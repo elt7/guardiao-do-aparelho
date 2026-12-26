@@ -54,7 +54,7 @@ na raiz do projeto.
 
 ```bash
 ./build.sh
-# saída: guardiao-aparelho-v1.apk
+# saída: guardiao-aparelho-v<versionName>.apk (roda os testes antes; exige JDK 17, SDK 34 e zip)
 ```
 
 Requer Android 8.0 (API 26) ou superior. APK pequeno, sem bibliotecas.
@@ -219,3 +219,40 @@ e de dois sinais):
 - Testes: 28 cenários JVM simulados (19 da v4.1 + 9 novos: certificado
   compartilhado, Samsung plataforma, fonte Monotype, origem isolada/
   combinada, overlay isolado/combinado, sem dupla, preservação).
+
+## Novidades da v4.2.1 — auditoria independente (motor + build)
+
+Correções comprovadas por testes (72 cenários JVM em `tests/TestMotor.java`):
+
+- **Impostor com certificado de plataforma/compartilhado**: APK fora do
+  sistema que alega Google/Samsung assinado com o certificado da
+  plataforma ou com um certificado compartilhado agora é "Identidade
+  inconsistente" (antes ficava Informativo). App fora do sistema assinado
+  com o certificado de plataforma recebe sinal forte (+25).
+- **Âncoras offline Google**: dois certificados Google reais (vistos no
+  GMS/Play Store do aparelho auditado) ficam embutidos no app. Fora do
+  sistema e fora de loja conhecida, só a âncora dá confiança — a
+  referência derivada do próprio aparelho não basta (um pré-instalado com
+  nome de fabricante poderia contaminá-la). Sem acesso à rede.
+- **Portas com predicado único** (`countsAsDirectDoor`): porta deduzida
+  direto sai do risco independente; porta não deduzida fica nele. App de
+  sistema atualizado que não tem assinatura compatível passa a deduzir
+  (antes zerava em silêncio).
+- **Bônus de app recente (+8)** só quando a parte independente já é ≥25
+  (antes portas já deduzidas disparavam o bônus: dupla contagem).
+- **Privacidade**: "2+ permissões incompatíveis" ignora finalidade
+  desconhecida e componentes de plataforma com assinatura compatível
+  (GMS/Play Store); localização em 2º plano do GMS continua contando.
+  SMS padrão alinhado com o motor.
+- **Origem desconhecida**: componente só de serviços que enxerga todos os
+  apps, pede isenção de bateria ou usa localização em 2º plano agora conta
+  como combinado. Fontes Monotype (0 serviços, 0 permissões) continuam 0.
+- **AppOps**: modo padrão usa a permissão concedida (overlay/uso); falha
+  parcial não anula a dedução dos instaladores medidos.
+- **Transparência**: versão única (`VERSION`) no cabeçalho, UI e apêndice;
+  "X desconhecidas (Y pontuaram)"; rótulos "não-sistema-puro"; fórmula de
+  Privacidade no relatório; botão do histórico não refaz a auditoria.
+- **Fórmulas em `computeScores()`** (estático, testado na JVM).
+- **build.sh**: exige JDK 17 e zip, roda os testes antes, falha se o
+  classes.dex não entrar no APK, confere versão, minSdk/targetSdk e
+  bloqueia qualquer permissão além de QUERY_ALL_PACKAGES.
