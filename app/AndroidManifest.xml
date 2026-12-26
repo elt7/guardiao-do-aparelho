@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.diego.guardiaoaparelho" android:versionCode="1" android:versionName="1.0">
+    package="com.diego.guardiaoaparelho" android:versionCode="6" android:versionName="4.2">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <!-- Única permissão do app, normal (sem aviso ao usuário): necessária para
          enxergar a lista completa de apps instalados (Android 11+ esconde).
@@ -18,5 +18,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Relatório .txt completo por auditoria: provedor somente-leitura,
+             sem permissão extra; só compartilha quando o usuário toca. -->
+        <provider
+            android:name=".MainActivity$ReportProvider"
+            android:authorities="com.diego.guardiaoaparelho.reports"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

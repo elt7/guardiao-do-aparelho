@@ -4,7 +4,7 @@
 # Pré-requisitos: JDK 17 e Android SDK (platform android-34 + build-tools 34).
 # Defina JAVA_HOME e ANDROID_HOME, ou deixe uma pasta tools/ local com
 # tools/jdk e tools/sdk — ela é usada automaticamente como reserva.
-# Saída: ./guardiao-aparelho-v1.apk (mude com OUTPUT=/caminho.apk ./build.sh)
+# Saída: ./guardiao-aparelho-v4.2.apk (mude com OUTPUT=/caminho.apk ./build.sh)
 set -e
 cd "$(dirname "$0")"
 
@@ -28,7 +28,7 @@ AJAR="$ANDROID_HOME/platforms/android-34/android.jar"
 [ -f "$AJAR" ] || { echo "platform android-34 não encontrada: $AJAR"; exit 1; }
 
 OUT="$PWD/build"
-APK="${OUTPUT:-$PWD/guardiao-aparelho-v1.apk}"
+APK="${OUTPUT:-$PWD/guardiao-aparelho-v4.2.apk}"
 rm -rf "$OUT" && mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/res"
 
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -Xlint:-options \
