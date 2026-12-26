@@ -76,6 +76,8 @@ public class MainActivity extends Activity {
     static final int BG = 0xFF0B1220, CARD = 0xFF16213A, TXT = 0xFFF1F5F9,
             MUT = 0xFF94A3B8, ACC = 0xFF4ADE80, WARN = 0xFFFACC15,
             BAD = 0xFFF87171, BLUE = 0xFF38BDF8, CARD2 = 0xFF1E2C4A, LINE = 0xFF24365C;
+    // v4.2.1: única fonte da versão (cabeçalho, UI e apêndice); o manifesto usa o mesmo versionName.
+    static final String VERSION = "4.2.1";
 
     // Grupos de permissões sensíveis: rótulo -> permissões Android
     static final LinkedHashMap<String, String[]> GROUPS = new LinkedHashMap<>();
@@ -174,6 +176,9 @@ public class MainActivity extends Activity {
         int category = -1; // ApplicationInfo.category (-1 = indefinida)
         Set<String> defaultRoles = new HashSet<>();
         Set<String> unexpectedGroups = new HashSet<>();
+        // v4.2.1: permissões concedidas (reserva do AppOps no modo padrão) e sinais novos
+        Set<String> grantedPerms = new HashSet<>();
+        boolean platformSignedOutsideSystem, originScored;
     }
 
     /** Estado explícito de uma verificação (v4): falha de leitura nunca vira "seguro". */
@@ -348,6 +353,7 @@ public class MainActivity extends Activity {
                             && (pi.requestedPermissionsFlags[i]
                                 & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0;
                     if (!granted) continue;
+                    r.grantedPerms.add(pi.requestedPermissions[i]);
                     if ("android.permission.ACCESS_BACKGROUND_LOCATION"
                             .equals(pi.requestedPermissions[i])) r.bgLocation = true;
                     if ("android.permission.ACCESS_FINE_LOCATION"
@@ -387,28 +393,39 @@ public class MainActivity extends Activity {
      * (conjunto vazio) é identidade não verificada, nunca inconsistente.
      */
     static void fillSignerHashes(PackageInfo pi, AppRow r) {
+        List<String> current = new ArrayList<>(), history = new ArrayList<>(),
+                legacy = new ArrayList<>();
+        boolean multiple = false;
         try {
             if (Build.VERSION.SDK_INT >= 28 && pi.signingInfo != null) {
                 SigningInfo si = pi.signingInfo;
-                Signature[] current = si.getApkContentsSigners();
-                if (current != null) for (Signature sig : current) {
-                    String h = sig == null ? null : hashSignature(sig);
-                    if (h != null) r.signerHashes.add(h);
-                }
-                if (!si.hasMultipleSigners()) {
-                    Signature[] hist = si.getSigningCertificateHistory();
-                    if (hist != null) for (Signature sig : hist) {
-                        String h = sig == null ? null : hashSignature(sig);
-                        if (h != null) r.signerHistoryHashes.add(h);
-                    }
-                }
+                addHashes(si.getApkContentsSigners(), current);
+                multiple = si.hasMultipleSigners();
+                if (!multiple) addHashes(si.getSigningCertificateHistory(), history);
             }
-            if (r.signerHashes.isEmpty() && pi.signatures != null)
-                for (Signature sig : pi.signatures) {
-                    String h = sig == null ? null : hashSignature(sig);
-                    if (h != null) r.signerHashes.add(h);
-                }
+            if (current.isEmpty()) addHashes(pi.signatures, legacy);
         } catch (Exception ignored) { /* conjunto vazio = não verificado */ }
+        applySignerHashes(r, current, history, multiple, legacy);
+    }
+
+    static void addHashes(Signature[] sigs, List<String> out) {
+        if (sigs == null) return;
+        for (Signature sig : sigs) {
+            String h = sig == null ? null : hashSignature(sig);
+            if (h != null) out.add(h);
+        }
+    }
+
+    /**
+     * v4.2.1: regra dos conjuntos isolada da API (testável na JVM).
+     * Atuais = todos os assinantes; histórico de rotação só vale com
+     * assinante único (API do Android); legado (pré-28) só se não houver atuais.
+     */
+    static void applySignerHashes(AppRow r, List<String> current, List<String> history,
+                                  boolean multipleSigners, List<String> legacy) {
+        if (current != null) r.signerHashes.addAll(current);
+        if (!multipleSigners && history != null) r.signerHistoryHashes.addAll(history);
+        if (r.signerHashes.isEmpty() && legacy != null) r.signerHashes.addAll(legacy);
         r.signerHistoryHashes.addAll(r.signerHashes);
         List<String> sorted = new ArrayList<>(r.signerHashes);
         Collections.sort(sorted);
@@ -502,6 +519,16 @@ public class MainActivity extends Activity {
                 new HashSet<String>());
     }
 
+    /**
+     * Âncoras offline (P3, v4.2.1): SHA-256 de certificados Google reais,
+     * observados no Google Play Services/Play Store do aparelho auditado
+     * (f0fd6c5b… histórico do GMS; 7ce83c1b… atual do GMS e da Play Store).
+     * Embutidos no app: nada é consultado na rede.
+     */
+    static final Set<String> GOOGLE_ANCHORS = new HashSet<>(java.util.Arrays.asList(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+            "7ce83c1b71f3d572fed04c8d40c5cb10ff75e6d87d9df6fbd53f0468c2905053"));
+
     static void classify(AppRow r, Set<String> platformSigners,
                          Set<String> googleSigners, Set<String> samsungSigners,
                          Set<String> sharedSigners) {
@@ -509,7 +536,9 @@ public class MainActivity extends Activity {
         Set<String> mine = allSignerHashes(r);
         boolean signerKnown = !mine.isEmpty();
         boolean signerIsPlatform = intersects(mine, platformSigners);
-        boolean signerIsGoogle = intersects(mine, googleSigners);
+        boolean anchoredGoogle = intersects(mine, GOOGLE_ANCHORS);
+        boolean localGoogle = intersects(mine, googleSigners);
+        boolean signerIsGoogle = anchoredGoogle || localGoogle;
         boolean signerIsSamsung = intersects(mine, samsungSigners);
         boolean signerShared = intersects(mine, sharedSigners);
         // Origem de instalação — falha de leitura ≠ origem desconhecida.
@@ -524,37 +553,50 @@ public class MainActivity extends Activity {
         else r.originKind = "instalador: " + r.installer;
         r.sideload = !r.systemFlag && !r.installerReadFailed
                 && !"com.android.vending".equals(r.installer);
-        boolean refKnown = (claimsGoogle && !googleSigners.isEmpty())
-                || (claimsSamsung && !samsungSigners.isEmpty());
+        // G3 (v4.2.1): fora do sistema e fora de loja conhecida, a referência
+        // derivada do próprio aparelho não basta (um pré-instalado com nome
+        // de fabricante poderia contaminá-la); só âncora offline dá confiança.
+        boolean localOnlyUnanchored = !r.systemFlag && !knownStoreInstaller(r);
+        boolean googleTrusted = anchoredGoogle || (localGoogle && !localOnlyUnanchored);
+        boolean samsungTrusted = signerIsSamsung && !localOnlyUnanchored;
+        // Google sempre tem referência (âncoras embutidas).
+        boolean refKnown = claimsGoogle || (claimsSamsung && !samsungSigners.isEmpty());
+        // F1 (v4.2.1): certificado de plataforma/compartilhado NÃO protege
+        // impostor — eles estão fora das referências de marca de propósito.
         r.identityInconsistent = !r.systemFlag && !r.updatedSystem && signerKnown
                 && refKnown && !knownStoreInstaller(r) && !r.installerReadFailed
-                && !signerShared
                 && ((claimsGoogle && !signerIsGoogle)
                  || (claimsSamsung && !signerIsSamsung));
-        r.identityUnverified = !r.identityInconsistent && (claimsGoogle || claimsSamsung)
-                && !signerIsGoogle && !signerIsSamsung
-                && (!signerKnown || !refKnown || knownStoreInstaller(r)
-                    || r.installerReadFailed);
+        r.platformSignedOutsideSystem = !r.systemFlag && !r.updatedSystem && signerIsPlatform;
         if (r.identityInconsistent) {
             r.classification = "Identidade inconsistente";
+            r.trustedVendor = false;
+        } else if (r.platformSignedOutsideSystem) {
+            r.classification = "Assinatura de plataforma fora do sistema (incomum — confira)";
             r.trustedVendor = false;
         } else if (signerIsPlatform && r.systemFlag) {
             // Assinatura de plataforma não prova fabricante (Samsung assina
             // a maior parte do sistema com ela): rótulo sem marca.
             r.classification = "Componente de sistema — assinatura de plataforma";
             r.trustedVendor = true;
-        } else if (signerIsGoogle && claimsGoogle) {
-            // Compatibilidade de assinatura ≠ fabricante comprovado: sem
-            // âncora externa offline, é só isto que o motor prova.
+        } else if (anchoredGoogle && claimsGoogle) {
+            r.classification = "Assinatura Google conhecida (âncora offline embutida)";
+            r.trustedVendor = true;
+        } else if (googleTrusted && claimsGoogle) {
+            // Compatibilidade com referência local ≠ fabricante comprovado.
             r.classification = "Assinatura compatível com referência Google";
             r.trustedVendor = true;
-        } else if (signerIsSamsung && claimsSamsung) {
+        } else if (samsungTrusted && claimsSamsung) {
             r.classification = "Assinatura compatível com referência Samsung";
             r.trustedVendor = true;
         } else if (signerShared && r.systemFlag) {
             r.classification = "Componente de sistema — certificado "
                     + "compartilhado entre fabricantes";
             r.trustedVendor = true;
+        } else if ((claimsGoogle && localGoogle) || (claimsSamsung && signerIsSamsung)) {
+            r.classification = "Assinatura igual à referência local do aparelho, sem âncora "
+                    + "(fora do sistema e de loja conhecida: não tratada como confiável)";
+            r.trustedVendor = false;
         } else if (claimsGoogle && knownStoreInstaller(r)) {
             r.classification = "Google via loja conhecida (assinatura própria; "
                     + "identidade não verificada pela referência)";
@@ -585,6 +627,10 @@ public class MainActivity extends Activity {
             r.classification = "Origem desconhecida";
             r.trustedVendor = false;
         }
+        // Alega fabricante, não é inconsistente e não ganhou confiança =
+        // identidade não verificada (diferente ≠ fraude).
+        r.identityUnverified = !r.identityInconsistent && (claimsGoogle || claimsSamsung)
+                && !r.trustedVendor;
     }
 
     String installerOf(String pkg) {
@@ -623,12 +669,25 @@ public class MainActivity extends Activity {
     }
 
     /** null = NÃO VERIFICADO (AppOps falhou), nunca "não permitido" disfarçado. */
-    Boolean appOpAllowed(String op, AppRow r) {
+    Boolean appOpAllowed(String op, AppRow r, String fallbackPerm) {
         try {
             AppOpsManager ao = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
             int uid = getPackageManager().getApplicationInfo(r.pkg, 0).uid;
-            return ao.checkOpNoThrow(op, uid, r.pkg) == AppOpsManager.MODE_ALLOWED;
+            return opAllowedFromMode(ao.checkOpNoThrow(op, uid, r.pkg), r, fallbackPerm);
         } catch (Exception e) { appOpsFailures++; return null; }
+    }
+
+    /**
+     * F8 (v4.2.1): no modo padrão (MODE_DEFAULT) o Android decide pela
+     * permissão concedida (pré-instalados, alvo antigo); antes isso era
+     * contado como "não permitido" e podia esconder overlay/uso.
+     */
+    static boolean opAllowedFromMode(int mode, AppRow r, String fallbackPerm) {
+        if (mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_FOREGROUND)
+            return true;
+        if (mode == AppOpsManager.MODE_DEFAULT)
+            return fallbackPerm != null && r.grantedPerms.contains(fallbackPerm);
+        return false;
     }
 
     String systemProp(String key) {
@@ -760,6 +819,204 @@ public class MainActivity extends Activity {
         return Math.min(16, sum);
     }
 
+    static boolean pureSystem(AppRow r) { return r.systemFlag && !r.updatedSystem; }
+
+    /**
+     * F3 (v4.2.1): predicado ÚNICO das portas diretas (acessibilidade/admin/
+     * notificações/instalador). Porta deduzida direto na Segurança sai do
+     * risco independente; porta NÃO deduzida direto fica no independente
+     * (nunca some em silêncio, nunca conta duas vezes). Sistema puro e
+     * assinatura compatível não deduzem direto, salvo identidade inconsistente.
+     */
+    static boolean countsAsDirectDoor(AppRow r) {
+        return r.identityInconsistent || (!r.trustedVendor && !pureSystem(r));
+    }
+
+    static boolean messagingPurpose(String p) {
+        return p.startsWith("social") || p.startsWith("mensagens");
+    }
+
+    /**
+     * M1+M2 (v4.2.1): "2+ permissões incompatíveis" na Privacidade só com
+     * finalidade conhecida e fora de componente de plataforma com assinatura
+     * compatível (a categoria do manifesto não descreve GMS/Play Store).
+     * Localização em 2º plano desses componentes continua contando.
+     */
+    static boolean countsForIncompatiblePrivacy(AppRow r) {
+        if ("desconhecida".equals(r.purpose)) return false;
+        if (r.trustedVendor && r.systemFlag && !r.identityInconsistent) return false;
+        return r.unexpectedGroups.size() >= 2;
+    }
+
+    /** Entradas medidas da auditoria (null = não exposto/NÃO VERIFICADO). */
+    static class ScoreInput {
+        boolean appsLoadFailed; int appsRead;
+        Boolean lockSecure, biometric, vpn, bootState;
+        Integer patchMonths, adb, devOpts;
+        String dnsMode;
+        boolean accVerified = true, adminsVerified = true, notifVerified = true;
+        int accUser, adminUser, notifUser, installersCounted, overlayCount, usageCount;
+        int appOpsFailures, unknownOrigin, unknownScored, unverifiedOrigin;
+        int spyAlerts, spyAttention;
+        List<AppRow> userApps = new ArrayList<>();
+    }
+
+    static class ScoreResult {
+        int security = 100, privacy = 100, reliability, measured, totalChecks, contextual;
+        boolean hasScore, provisional;
+        int appsWithTrackers, heavyTrackers, adIdApps, bgLocUnexpected, incompatibleApps;
+        List<String> secDeductions = new ArrayList<>(), privDeductions = new ArrayList<>();
+        List<Check> checks = new ArrayList<>();
+    }
+
+    /**
+     * v4.2.1: fórmulas de Segurança, Privacidade e Confiabilidade num método
+     * estático e puro (testado na JVM), sem mudar a estrutura documentada.
+     */
+    static ScoreResult computeScores(ScoreInput in) {
+        ScoreResult s = new ScoreResult();
+        List<AppRow> ua = in.userApps == null ? new ArrayList<AppRow>() : in.userApps;
+        for (AppRow r : ua) {
+            if (!r.trackers.isEmpty()) s.appsWithTrackers++;
+            if (r.trackers.size() >= 5) s.heavyTrackers++;
+            if (r.grantedGroups.contains("🆔 ID de publicidade")) s.adIdApps++;
+            // M3: mesma exceção de finalidade do motor (mapas e mensagens/SMS padrão)
+            if (r.bgLocation && !r.purpose.startsWith("mapas")
+                    && !messagingPurpose(r.purpose)) s.bgLocUnexpected++;
+            if (countsForIncompatiblePrivacy(r)) s.incompatibleApps++;
+        }
+        boolean appOpsVerified = in.appOpsFailures == 0;
+        List<Check> checks = s.checks;
+        checks.add(new Check("Lista de apps e assinaturas",
+                in.appsLoadFailed ? "NÃO VERIFICADO" : "SEGURO",
+                in.appsLoadFailed ? "PackageManager falhou" : in.appsRead + " apps lidos"));
+        checks.add(new Check("Bloqueio de tela",
+                in.lockSecure == null ? "NÃO VERIFICADO" : in.lockSecure ? "SEGURO" : "RISCO",
+                in.lockSecure == null ? "não exposto" : in.lockSecure ? "ativo" : "inativo"));
+        checks.add(new Check("Biometria",
+                in.biometric == null ? "NÃO VERIFICADO" : in.biometric ? "SEGURO" : "ALERTA",
+                in.biometric == null ? "não exposto"
+                        : in.biometric ? "cadastrada" : "não cadastrada"));
+        checks.add(new Check("Patch de segurança",
+                in.patchMonths == null ? "NÃO VERIFICADO"
+                        : in.patchMonths > 6 ? "RISCO" : in.patchMonths > 3 ? "ALERTA" : "SEGURO",
+                in.patchMonths == null ? "não exposto" : in.patchMonths + " mês(es)"));
+        checks.add(new Check("Depuração USB",
+                in.adb == null ? "NÃO VERIFICADO" : in.adb == 1 ? "RISCO" : "SEGURO",
+                in.adb == null ? "não exposto" : in.adb == 1 ? "ligada" : "desligada"));
+        checks.add(new Check("Opções de desenvolvedor",
+                in.devOpts == null ? "NÃO VERIFICADO" : in.devOpts == 1 ? "ALERTA" : "SEGURO",
+                in.devOpts == null ? "não exposto" : in.devOpts == 1 ? "ligadas" : "desligadas"));
+        checks.add(new Check("Acessibilidade",
+                !in.accVerified ? "NÃO VERIFICADO" : in.accUser > 0 ? "ALERTA" : "SEGURO",
+                !in.accVerified ? "falha de leitura" : in.accUser
+                        + " app(s) contados (fora de sistema puro/assinatura compatível)"));
+        checks.add(new Check("Administradores",
+                !in.adminsVerified ? "NÃO VERIFICADO" : in.adminUser > 0 ? "RISCO" : "SEGURO",
+                !in.adminsVerified ? "falha de leitura" : in.adminUser + " app(s)"));
+        checks.add(new Check("Ouvintes de notificação",
+                !in.notifVerified ? "NÃO VERIFICADO" : in.notifUser > 0 ? "ALERTA" : "SEGURO",
+                !in.notifVerified ? "falha de leitura" : in.notifUser + " app(s)"));
+        checks.add(new Check("Poderes especiais (AppOps)",
+                !appOpsVerified ? "NÃO VERIFICADO"
+                        : in.installersCounted > 0 ? "ALERTA" : "SEGURO",
+                (appOpsVerified ? "" : in.appOpsFailures + " leitura(s) falharam; medidos: ")
+                        + in.installersCounted + " instalador(es) contado(s), "
+                        + in.overlayCount + " com overlay, "
+                        + in.usageCount + " com acesso ao uso"));
+        checks.add(new Check("Origem dos apps",
+                in.appsLoadFailed || in.unverifiedOrigin > 0 ? "NÃO VERIFICADO"
+                        : in.unknownOrigin > 0 ? "ALERTA" : "SEGURO",
+                in.unknownOrigin + " desconhecida(s) (" + in.unknownScored
+                        + " pontuaram), " + in.unverifiedOrigin
+                        + " não verificada(s) por falha de leitura"));
+        checks.add(new Check("Risco contextual dos apps",
+                in.appsLoadFailed ? "NÃO VERIFICADO"
+                        : in.spyAlerts > 0 ? "RISCO"
+                        : in.spyAttention > 0 ? "ALERTA" : "SEGURO",
+                in.spyAlerts + " suspeito(s)/alto risco, "
+                        + in.spyAttention + " em atenção"));
+        checks.add(new Check("Rastreadores (privacidade)",
+                in.appsLoadFailed ? "NÃO VERIFICADO"
+                        : s.heavyTrackers > 0 ? "ALERTA" : "SEGURO",
+                s.appsWithTrackers + "/" + ua.size()
+                        + " apps não-sistema-puro com rastreador"));
+        checks.add(new Check("VPN",
+                in.vpn == null ? "NÃO VERIFICADO" : "SEGURO",
+                in.vpn == null ? "não exposto" : in.vpn ? "ativa" : "nenhuma detectada"));
+        checks.add(new Check("DNS privado",
+                in.dnsMode == null ? "NÃO VERIFICADO" : "SEGURO",
+                in.dnsMode == null ? "não exposto" : in.dnsMode));
+        checks.add(new Check("Boot verificado",
+                in.bootState == null ? "NÃO VERIFICADO" : in.bootState ? "SEGURO" : "RISCO",
+                in.bootState == null ? "não exposto"
+                        : in.bootState ? "verificado" : "não verificado"));
+        for (Check c : checks) if (c.verified()) s.measured++;
+        s.totalChecks = checks.size();
+        s.reliability = s.totalChecks == 0 ? 0 : s.measured * 100 / s.totalChecks;
+        s.hasScore = s.reliability >= 60 && !in.appsLoadFailed;
+        s.provisional = s.hasScore && s.reliability < 85;
+
+        if (in.lockSecure != null && !in.lockSecure) { s.security -= 25;
+            s.secDeductions.add("-25 sem bloqueio de tela seguro"); }
+        if (in.biometric != null && !in.biometric) { s.security -= 10;
+            s.secDeductions.add("-10 sem biometria cadastrada"); }
+        if (in.patchMonths != null && in.patchMonths > 3) {
+            int d = in.patchMonths > 12 ? 20 : in.patchMonths > 6 ? 10 : 5;
+            s.security -= d;
+            s.secDeductions.add("-" + d + " patch de segurança com " + in.patchMonths + " meses"); }
+        if (in.adb != null && in.adb == 1) { s.security -= 10;
+            s.secDeductions.add("-10 depuração USB ligada"); }
+        if (in.devOpts != null && in.devOpts == 1) { s.security -= 5;
+            s.secDeductions.add("-5 opções de desenvolvedor ligadas"); }
+        if (in.accVerified && in.accUser > 0) { int d = Math.min(12, in.accUser * 6);
+            s.security -= d;
+            s.secDeductions.add("-" + d + " acessibilidade ativa em " + in.accUser
+                    + " app(s) fora de sistema puro/assinatura compatível"); }
+        if (in.adminsVerified && in.adminUser > 0) { int d = Math.min(10, in.adminUser * 10);
+            s.security -= d;
+            s.secDeductions.add("-" + d + " administrador do dispositivo ativo"); }
+        if (in.notifVerified && in.notifUser > 0) { int d = Math.min(8, in.notifUser * 4);
+            s.security -= d;
+            s.secDeductions.add("-" + d + " ouvinte(s) de notificação ativo(s)"); }
+        // F10: instalador medido deduz mesmo com falha parcial do AppOps
+        // (a falha continua derrubando a Confiabilidade via NÃO VERIFICADO).
+        if (in.installersCounted > 0) {
+            int d = Math.min(10, in.installersCounted * 5); s.security -= d;
+            s.secDeductions.add("-" + d + " app(s) podem instalar outros apps"
+                    + (appOpsVerified ? "" : " (medição parcial: " + in.appOpsFailures
+                    + " leitura(s) do AppOps falharam)")); }
+        s.contextual = contextualDeduction(ua);
+        if (s.contextual > 0) { s.security -= s.contextual;
+            s.secDeductions.add("-" + s.contextual + " risco contextual independente "
+                    + "dos apps (identidade/origem/ícone/overlay/permissões; portas "
+                    + "já deduzidas não entram de novo)"); }
+        // Privacidade: rastreador é indicador de coleta, não malware.
+        if (!ua.isEmpty() && s.appsWithTrackers > 0) {
+            int pct = s.appsWithTrackers * 100 / ua.size();
+            int d = pct > 75 ? 15 : pct > 50 ? 10 : pct > 25 ? 5 : 0;
+            if (d > 0) { s.privacy -= d;
+                s.privDeductions.add("-" + d + " " + pct
+                        + "% dos apps não-sistema-puro têm rastreador embutido"); }
+        }
+        if (s.heavyTrackers > 0) { int d = Math.min(10, s.heavyTrackers * 2);
+            s.privacy -= d;
+            s.privDeductions.add("-" + d + " app(s) com 5+ empresas rastreando"); }
+        if (s.adIdApps > 0) { int d = Math.min(5, s.adIdApps); s.privacy -= d;
+            s.privDeductions.add("-" + d + " app(s) com acesso ao ID de publicidade"); }
+        if (s.bgLocUnexpected > 0) { int d = Math.min(9, s.bgLocUnexpected * 3);
+            s.privacy -= d;
+            s.privDeductions.add("-" + d + " app(s) com localização em 2º plano "
+                    + "sem finalidade que explique"); }
+        if (s.incompatibleApps > 0) { int d = Math.min(10, s.incompatibleApps * 2);
+            s.privacy -= d;
+            s.privDeductions.add("-" + d + " app(s) com 2+ permissões "
+                    + "incompatíveis com a finalidade"); }
+        s.security = Math.max(0, s.security);
+        s.privacy = Math.max(0, s.privacy);
+        return s;
+    }
+
     /**
      * Motor de risco contextual v4 (substitui a soma cega da v3).
      * Categorias: Informativo (<10), Atenção (10–24), Suspeito (25–44),
@@ -775,33 +1032,44 @@ public class MainActivity extends Activity {
         r.purpose = purposeOf(r);
         Set<String> expected = expectedGroups(r.purpose);
         r.unexpectedGroups = new HashSet<>();
-        for (String g : r.grantedGroups)
-            if (!expected.contains(g) && HIGH_GROUPS.contains(g))
-                r.unexpectedGroups.add(g);
-        boolean messaging = r.purpose.startsWith("social")
-                || r.purpose.startsWith("mensagens");
+        // M1 (v4.2.1): sem finalidade conhecida não há "esperado" — nada é
+        // marcado como incompatível (a regra de 6+ grupos continua abaixo).
+        if (!"desconhecida".equals(r.purpose))
+            for (String g : r.grantedGroups)
+                if (!expected.contains(g) && HIGH_GROUPS.contains(g))
+                    r.unexpectedGroups.add(g);
+        boolean messaging = messagingPurpose(r.purpose);
         boolean automation = r.purpose.startsWith("acessibilidade")
                 || r.purpose.startsWith("assistente")
                 || r.purpose.startsWith("tela inicial");
         int sc = 0; List<String> why = new ArrayList<>();
+        r.originScored = false;
         if (r.identityInconsistent) { sc += 25;
             why.add("identidade inconsistente: alega fabricante, nenhum certificado "
                     + "(atual/histórico) no conjunto de referência e instalador "
-                    + "não é loja conhecida"); }
-        int scBeforeDoors = sc;
+                    + "não é loja conhecida");
+            if (r.platformSignedOutsideSystem)
+                why.add("a assinatura é a de PLATAFORMA do aparelho — não prova "
+                        + "fabricante e é incomum fora do sistema");
+        } else if (r.platformSignedOutsideSystem) { sc += 25;
+            why.add("assinado com o certificado de PLATAFORMA do aparelho, mas "
+                    + "instalado fora do sistema — combinação incomum (chaves de "
+                    + "plataforma vazadas já assinaram malware)"); }
+        int accPts = 0, adminPts = 0, notifPts = 0, instPts = 0;
         if (accessibility.contains(r.pkg)) {
-            if (automation) { sc += 8;
+            if (automation) { accPts = 8;
                 why.add("acessibilidade ativa — esperado para " + r.purpose + " (peso reduzido)"); }
-            else { sc += 30;
+            else { accPts = 30;
                 why.add("acessibilidade ativa (lê a tela e toca por você)"); }
         }
-        if (admins.contains(r.pkg)) { sc += 25;
+        if (admins.contains(r.pkg)) { adminPts = 25;
             why.add("administrador do dispositivo (pode travar desinstalação)"); }
         if (notif.contains(r.pkg)) {
-            if (messaging || automation) { sc += 6;
+            if (messaging || automation) { notifPts = 6;
                 why.add("lê notificações — comum em " + r.purpose + " (peso reduzido)"); }
-            else { sc += 20; why.add("lê suas notificações"); }
+            else { notifPts = 20; why.add("lê suas notificações"); }
         }
+        sc += accPts + adminPts + notifPts;
         int overlayPoints = 0;
         if (overlayPkgs.contains(r.pkg)) {
             if (automation || r.purpose.startsWith("navegador")) { overlayPoints = 5;
@@ -810,14 +1078,18 @@ public class MainActivity extends Activity {
             sc += overlayPoints;
         }
         if (installerPkgs.contains(r.pkg)) {
-            if (KNOWN_STORES.contains(r.pkg)) { sc += 3;
+            if (KNOWN_STORES.contains(r.pkg)) { instPts = 3;
                 why.add("pode instalar apps — é uma loja conhecida"); }
-            else { sc += 15; why.add("pode instalar outros apps"); }
+            else { instPts = 15; why.add("pode instalar outros apps"); }
+            sc += instPts;
         }
-        // v4.2: overlay NÃO tem dedução direta na Segurança, então não pode
-        // sair do score independente (na v4.1 o sinal sumia da nota). Ele
-        // contribui só via risco contextual — sem dupla penalização.
-        r.directDoorPoints = (sc - scBeforeDoors) - overlayPoints;
+        // F3 (v4.2.1): só sai do independente o que a Segurança deduz direto
+        // (mesmo predicado de countUser/instaladores). Overlay não tem dedução
+        // direta e fica no independente (v4.2).
+        r.directDoorPoints = countsAsDirectDoor(r)
+                ? accPts + adminPts + notifPts
+                  + (KNOWN_STORES.contains(r.pkg) ? 0 : instPts)
+                : 0;
         if (usagePkgs.contains(r.pkg)) {
             if (automation || r.purpose.startsWith("produtividade")) { sc += 6;
                 why.add("vê uso de apps — comum em " + r.purpose); }
@@ -828,22 +1100,27 @@ public class MainActivity extends Activity {
         else if (r.hiddenIcon)
             why.add("sem ícone na tela inicial — componente sem tela inicial "
                     + "esperada (não pontuou)");
-        // Origem: sinal fraco — APK manual sozinho NÃO é malware.
-        // v4.2: origem desconhecida só pontua combinada com outro sinal
-        // (interface, permissão sensível ou poder especial). Componente
-        // sem atividades/permissões — ex.: fonte de tema instalada pelo
-        // serviço do fabricante, que não registra instalador — é só
-        // informativo. Regra genérica, sem exceção por nome/pacote.
+        // Origem: sinal fraco — APK manual sozinho NÃO é malware. Origem
+        // desconhecida só pontua combinada com outro sinal. F9 (v4.2.1):
+        // componente só de serviços que enxerga todos os apps ou pede para
+        // nunca ser pausado também conta como combinado (fonte Monotype, com
+        // 0 serviços e 0 permissões, continua informativa). Regra genérica.
+        boolean serviceOnlyRisk = r.serviceCount > 0
+                && (r.requestedPerms.contains("android.permission.QUERY_ALL_PACKAGES")
+                    || r.requestedPerms.contains(
+                        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
+                    || r.bgLocation);
         boolean originCombined = r.activityCount > 0
                 || !r.grantedGroups.isEmpty() || r.bgLocation
                 || accessibility.contains(r.pkg) || admins.contains(r.pkg)
                 || notif.contains(r.pkg) || overlayPkgs.contains(r.pkg)
                 || installerPkgs.contains(r.pkg) || usagePkgs.contains(r.pkg)
-                || r.identityInconsistent;
+                || r.identityInconsistent || r.platformSignedOutsideSystem
+                || serviceOnlyRisk;
         if ("desconhecida".equals(r.originKind) && !r.systemFlag
-                && originCombined) { sc += 10;
+                && originCombined) { sc += 10; r.originScored = true;
             why.add("origem de instalação desconhecida, combinada com "
-                    + "interface/permissões/poderes"); }
+                    + "interface/permissões/poderes/serviços"); }
         else if ("desconhecida".equals(r.originKind) && !r.systemFlag)
             why.add("origem de instalação desconhecida, sem outros sinais "
                     + "(componente sem interface/permissões) — não pontuou");
@@ -888,8 +1165,12 @@ public class MainActivity extends Activity {
         if (r.requestedPerms.contains(
                 "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")) { sc += 3;
             why.add("pede para nunca ser pausado pela bateria"); }
+        // F2 (v4.2.1): bônus de app recente só quando a parte INDEPENDENTE
+        // (sem portas já deduzidas direto) chega a 25 — antes as portas
+        // disparavam o bônus e ele caía no independente (dupla contagem).
         long ageDays = (System.currentTimeMillis() - r.firstInstall) / 86400000L;
-        if (ageDays <= 30 && sc >= 25) { sc += 8;
+        int indepBeforeAge = Math.max(0, sc - r.directDoorPoints);
+        if (ageDays <= 30 && indepBeforeAge >= 25) { sc += 8;
             why.add("instalado há " + Math.max(0, ageDays) + " dia(s)"); }
         // Contexto de identidade: assinatura compatível não vira "espião" por permissão
         // elevada; pré-instalado de terceiro tem peso reduzido, não zerado.
@@ -1083,21 +1364,21 @@ public class MainActivity extends Activity {
         usagePkgs = new HashSet<>();
         appOpsFailures = 0;
         for (AppRow r : userApps) {
-            if (Boolean.TRUE.equals(appOpAllowed(
-                    AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, r))) {
+            // F8: MODE_DEFAULT cai na permissão concedida (overlay/uso)
+            if (Boolean.TRUE.equals(appOpAllowed(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+                    r, "android.permission.SYSTEM_ALERT_WINDOW"))) {
                 overlay.add(r); overlayPkgs.add(r.pkg); }
             if (Boolean.TRUE.equals(appOpAllowed(
-                    "android:request_install_packages", r))) {
+                    "android:request_install_packages", r, null))) {
                 installers.add(r); installerPkgs.add(r.pkg); }
-            if (Boolean.TRUE.equals(appOpAllowed(
-                    AppOpsManager.OPSTR_GET_USAGE_STATS, r)))
+            if (Boolean.TRUE.equals(appOpAllowed(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    r, "android.permission.PACKAGE_USAGE_STATS")))
                 usagePkgs.add(r.pkg);
         }
         boolean appOpsVerified = appOpsFailures == 0;
         // Risco contextual + trackers (privacidade, não malware)
         List<AppRow> spyAlerts = new ArrayList<>(), spyAttention = new ArrayList<>();
-        int appsWithTrackers = 0, heavyTrackers = 0, adIdApps = 0,
-                bgLocUnexpected = 0, incompatibleApps = 0, inconsistentApps = 0;
+        int inconsistentApps = 0;
         Map<String, Integer> trackerCompanyCount = new HashMap<>();
         for (AppRow r : userApps) {
             scoreSpy(r, accessibility, notifListeners, admins,
@@ -1105,12 +1386,6 @@ public class MainActivity extends Activity {
             if ("Suspeito".equals(r.riskCategory)
                     || "Alto risco".equals(r.riskCategory)) spyAlerts.add(r);
             else if ("Atenção".equals(r.riskCategory)) spyAttention.add(r);
-            if (!r.trackers.isEmpty()) appsWithTrackers++;
-            if (r.trackers.size() >= 5) heavyTrackers++;
-            if (r.grantedGroups.contains("🆔 ID de publicidade")) adIdApps++;
-            if (r.bgLocation && !r.purpose.startsWith("mapas")
-                    && !r.purpose.startsWith("social")) bgLocUnexpected++;
-            if (r.unexpectedGroups.size() >= 2) incompatibleApps++;
             if (r.identityInconsistent) inconsistentApps++;
             for (String t : r.trackers) {
                 Integer n = trackerCompanyCount.get(t);
@@ -1153,10 +1428,13 @@ public class MainActivity extends Activity {
         Boolean vpn = vpnActive();
 
         List<AppRow> sideloaded = new ArrayList<>(), unknownOrigin = new ArrayList<>();
-        int unverifiedOrigin = 0;
+        int unverifiedOrigin = 0, unknownScored = 0;
         for (AppRow r : userApps) {
             if (r.sideload) sideloaded.add(r);
-            if ("desconhecida".equals(r.originKind)) unknownOrigin.add(r);
+            if ("desconhecida".equals(r.originKind)) {
+                unknownOrigin.add(r);
+                if (r.originScored) unknownScored++;
+            }
             if ("não verificada".equals(r.originKind)) unverifiedOrigin++;
         }
 
@@ -1174,133 +1452,31 @@ public class MainActivity extends Activity {
         int notifUser = countUser(notifListeners, byPkg);
         int installersCounted = 0;
         for (AppRow r : installers)
-            if (!r.trustedVendor && !KNOWN_STORES.contains(r.pkg)) installersCounted++;
-
-        List<Check> checks = new ArrayList<>();
-        checks.add(new Check("Lista de apps e assinaturas",
-                appsLoadFailed ? "NÃO VERIFICADO" : "SEGURO",
-                appsLoadFailed ? "PackageManager falhou" : apps.size() + " apps lidos"));
-        checks.add(new Check("Bloqueio de tela",
-                lockSecure == null ? "NÃO VERIFICADO" : lockSecure ? "SEGURO" : "RISCO",
-                lockSecure == null ? "não exposto" : lockSecure ? "ativo" : "inativo"));
-        checks.add(new Check("Biometria",
-                biometric == null ? "NÃO VERIFICADO" : biometric ? "SEGURO" : "ALERTA",
-                biometric == null ? "não exposto" : biometric ? "cadastrada" : "não cadastrada"));
-        checks.add(new Check("Patch de segurança",
-                patchMonths == null ? "NÃO VERIFICADO"
-                        : patchMonths > 6 ? "RISCO" : patchMonths > 3 ? "ALERTA" : "SEGURO",
-                patchMonths == null ? "não exposto" : patchMonths + " mês(es)"));
-        checks.add(new Check("Depuração USB",
-                adb == null ? "NÃO VERIFICADO" : adb == 1 ? "RISCO" : "SEGURO",
-                adb == null ? "não exposto" : adb == 1 ? "ligada" : "desligada"));
-        checks.add(new Check("Opções de desenvolvedor",
-                devOpts == null ? "NÃO VERIFICADO" : devOpts == 1 ? "ALERTA" : "SEGURO",
-                devOpts == null ? "não exposto" : devOpts == 1 ? "ligadas" : "desligadas"));
-        checks.add(new Check("Acessibilidade",
-                !accVerified ? "NÃO VERIFICADO" : accUser > 0 ? "ALERTA" : "SEGURO",
-                !accVerified ? "falha de leitura" : accUser + " app(s) sem assinatura compatível/sistema"));
-        checks.add(new Check("Administradores",
-                !adminsVerified ? "NÃO VERIFICADO" : adminUser > 0 ? "RISCO" : "SEGURO",
-                !adminsVerified ? "falha de leitura" : adminUser + " app(s)"));
-        checks.add(new Check("Ouvintes de notificação",
-                !notifVerified ? "NÃO VERIFICADO" : notifUser > 0 ? "ALERTA" : "SEGURO",
-                !notifVerified ? "falha de leitura" : notifUser + " app(s)"));
-        checks.add(new Check("Poderes especiais (AppOps)",
-                !appOpsVerified ? "NÃO VERIFICADO"
-                        : installersCounted > 0 ? "ALERTA" : "SEGURO",
-                !appOpsVerified ? appOpsFailures + " leitura(s) falharam"
-                        : installersCounted + " instalador(es)"));
-        checks.add(new Check("Origem dos apps",
-                appsLoadFailed || unverifiedOrigin > 0 ? "NÃO VERIFICADO"
-                        : !unknownOrigin.isEmpty() ? "ALERTA" : "SEGURO",
-                unknownOrigin.size() + " desconhecida(s), " + unverifiedOrigin
-                        + " não verificada(s) por falha de leitura"));
-        checks.add(new Check("Risco contextual dos apps",
-                appsLoadFailed ? "NÃO VERIFICADO"
-                        : !spyAlerts.isEmpty() ? "RISCO"
-                        : !spyAttention.isEmpty() ? "ALERTA" : "SEGURO",
-                spyAlerts.size() + " suspeito(s)/alto risco, "
-                        + spyAttention.size() + " em atenção"));
-        checks.add(new Check("Rastreadores (privacidade)",
-                appsLoadFailed ? "NÃO VERIFICADO"
-                        : heavyTrackers > 0 ? "ALERTA" : "SEGURO",
-                appsWithTrackers + "/" + userApps.size() + " apps com rastreador"));
-        checks.add(new Check("VPN",
-                vpn == null ? "NÃO VERIFICADO" : "SEGURO",
-                vpn == null ? "não exposto" : vpn ? "ativa" : "nenhuma detectada"));
-        checks.add(new Check("DNS privado",
-                dnsMode == null ? "NÃO VERIFICADO" : "SEGURO",
-                dnsMode == null ? "não exposto" : dnsMode));
+            if (countsAsDirectDoor(r) && !KNOWN_STORES.contains(r.pkg)) installersCounted++;
         Boolean bootState = verifiedBoot != null ? "green".equals(verifiedBoot)
                 : flashLocked != null ? "1".equals(flashLocked) : null;
-        checks.add(new Check("Boot verificado",
-                bootState == null ? "NÃO VERIFICADO" : bootState ? "SEGURO" : "RISCO",
-                bootState == null ? "não exposto" : bootState ? "verificado" : "não verificado"));
+        ScoreInput si = new ScoreInput();
+        si.appsLoadFailed = appsLoadFailed; si.appsRead = apps.size();
+        si.lockSecure = lockSecure; si.biometric = biometric; si.patchMonths = patchMonths;
+        si.adb = adb; si.devOpts = devOpts; si.vpn = vpn; si.dnsMode = dnsMode;
+        si.bootState = bootState;
+        si.accVerified = accVerified; si.adminsVerified = adminsVerified;
+        si.notifVerified = notifVerified;
+        si.accUser = accUser; si.adminUser = adminUser; si.notifUser = notifUser;
+        si.installersCounted = installersCounted; si.overlayCount = overlay.size();
+        si.usageCount = usagePkgs.size(); si.appOpsFailures = appOpsFailures;
+        si.unknownOrigin = unknownOrigin.size(); si.unknownScored = unknownScored;
+        si.unverifiedOrigin = unverifiedOrigin;
+        si.spyAlerts = spyAlerts.size(); si.spyAttention = spyAttention.size();
+        si.userApps = userApps;
+        ScoreResult sr = computeScores(si);
+        List<Check> checks = sr.checks;
         lastChecks = checks;
-        int measured = 0;
-        for (Check c : checks) if (c.verified()) measured++;
-        int totalChecks = checks.size();
-        int reliability = totalChecks == 0 ? 0 : measured * 100 / totalChecks;
-        boolean hasScore = reliability >= 60 && !appsLoadFailed;
-        boolean provisional = hasScore && reliability < 85;
-
-        int security = 100, privacy = 100;
-        List<String> secDeductions = new ArrayList<>(), privDeductions = new ArrayList<>();
-        if (lockSecure != null && !lockSecure) { security -= 25;
-            secDeductions.add("-25 sem bloqueio de tela seguro"); }
-        if (biometric != null && !biometric) { security -= 10;
-            secDeductions.add("-10 sem biometria cadastrada"); }
-        if (patchMonths != null && patchMonths > 3) {
-            int d = patchMonths > 12 ? 20 : patchMonths > 6 ? 10 : 5;
-            security -= d;
-            secDeductions.add("-" + d + " patch de segurança com " + patchMonths + " meses"); }
-        if (adb != null && adb == 1) { security -= 10;
-            secDeductions.add("-10 depuração USB ligada"); }
-        if (devOpts != null && devOpts == 1) { security -= 5;
-            secDeductions.add("-5 opções de desenvolvedor ligadas"); }
-        if (accVerified && accUser > 0) { int d = Math.min(12, accUser * 6);
-            security -= d;
-            secDeductions.add("-" + d + " acessibilidade ativa em " + accUser
-                    + " app(s) sem assinatura compatível/sistema"); }
-        if (adminsVerified && adminUser > 0) { int d = Math.min(10, adminUser * 10);
-            security -= d;
-            secDeductions.add("-" + d + " administrador do dispositivo ativo"); }
-        if (notifVerified && notifUser > 0) { int d = Math.min(8, notifUser * 4);
-            security -= d;
-            secDeductions.add("-" + d + " ouvinte(s) de notificação ativo(s)"); }
-        if (appOpsVerified && installersCounted > 0) {
-            int d = Math.min(10, installersCounted * 5); security -= d;
-            secDeductions.add("-" + d + " app(s) podem instalar outros apps"); }
-        // v4.2: identidade/origem/overlay sem dedução direta (só via risco
-        // independente) e portas diretas fora do risco — nada conta 2x.
-        int contextual = contextualDeduction(userApps);
-        if (contextual > 0) { security -= contextual;
-            secDeductions.add("-" + contextual + " risco contextual independente "
-                    + "dos apps (identidade/origem/ícone/permissões; portas já "
-                    + "deduzidas não entram de novo)"); }
-        // Privacidade: rastreador é indicador de coleta, não malware.
-        if (!userApps.isEmpty() && appsWithTrackers > 0) {
-            int pct = appsWithTrackers * 100 / userApps.size();
-            int d = pct > 75 ? 15 : pct > 50 ? 10 : pct > 25 ? 5 : 0;
-            if (d > 0) { privacy -= d;
-                privDeductions.add("-" + d + " " + pct
-                        + "% dos seus apps têm rastreador embutido"); }
-        }
-        if (heavyTrackers > 0) { int d = Math.min(10, heavyTrackers * 2);
-            privacy -= d;
-            privDeductions.add("-" + d + " app(s) com 5+ empresas rastreando"); }
-        if (adIdApps > 0) { int d = Math.min(5, adIdApps); privacy -= d;
-            privDeductions.add("-" + d + " app(s) com acesso ao ID de publicidade"); }
-        if (bgLocUnexpected > 0) { int d = Math.min(9, bgLocUnexpected * 3);
-            privacy -= d;
-            privDeductions.add("-" + d + " app(s) com localização em 2º plano "
-                    + "sem finalidade que explique"); }
-        if (incompatibleApps > 0) { int d = Math.min(10, incompatibleApps * 2);
-            privacy -= d;
-            privDeductions.add("-" + d + " app(s) com 2+ permissões "
-                    + "incompatíveis com a finalidade"); }
-        security = Math.max(0, security);
-        privacy = Math.max(0, privacy);
+        int measured = sr.measured, totalChecks = sr.totalChecks, reliability = sr.reliability;
+        boolean hasScore = sr.hasScore, provisional = sr.provisional;
+        int security = sr.security, privacy = sr.privacy, contextual = sr.contextual;
+        int appsWithTrackers = sr.appsWithTrackers;
+        List<String> secDeductions = sr.secDeductions, privDeductions = sr.privDeductions;
         int score = security; // histórico/dashboard principal = Segurança
         String level = !hasScore ? "Sem nota"
                 : (provisional ? "Nota provisória • " : "")
@@ -1335,7 +1511,7 @@ public class MainActivity extends Activity {
 
         // ----- Cabeçalho + três indicadores -----
         root.addView(tv("Guardião do Aparelho", 26, TXT, true));
-        root.addView(tv("Auditoria de privacidade 100% offline — sem permissão de internet, "
+        root.addView(tv("v" + VERSION + " • Auditoria de privacidade 100% offline — sem permissão de internet, "
                 + "nada sai do aparelho.", 13, MUT, false));
 
         LinearLayout scoreCard = card();
@@ -1407,7 +1583,9 @@ public class MainActivity extends Activity {
                 12, MUT, false));
 
         // ----- Dashboard: resumos clicáveis -----
-        int doorsActive = accUser + adminUser + notifUser + overlay.size() + installers.size();
+        // F12: todas as portas abertas (mesma contagem dos cartões da aba Aparelho)
+        int doorsActive = accessibility.size() + admins.size() + notifListeners.size()
+                + overlay.size() + installers.size();
         LinearLayout tileRow1 = new LinearLayout(this);
         tileRow1.setOrientation(LinearLayout.HORIZONTAL);
         tileRow1.addView(tile("Suspeito / alto risco", String.valueOf(spyAlerts.size()),
@@ -1443,7 +1621,7 @@ public class MainActivity extends Activity {
         }
 
         StringBuilder rep = new StringBuilder();
-        rep.append("🛡️ Guardião do Aparelho v4.1 — relatório completo da auditoria — ").append(today).append("\n");
+        rep.append("🛡️ Guardião do Aparelho v").append(VERSION).append(" — relatório completo da auditoria — ").append(today).append("\n");
         rep.append("Segurança: ").append(hasScore ? security + "/100" : "Sem nota")
            .append(" • Privacidade: ").append(hasScore ? privacy + "/100" : "Sem nota")
            .append(" • Confiabilidade: ").append(reliability).append("% (")
@@ -1464,7 +1642,7 @@ public class MainActivity extends Activity {
                 + "e 'evidência confirmada' nunca é afirmada sem prova verificável.");
         LinearLayout spyCard = card();
         if (spyAlerts.isEmpty() && spyAttention.isEmpty())
-            spyCard.addView(tv("Nenhum app seu acima de Informativo. ✅", 14, ACC, false));
+            spyCard.addView(tv("Nenhum app não-sistema-puro acima de Informativo. ✅", 14, ACC, false));
         List<AppRow> riskList = new ArrayList<>();
         riskList.addAll(spyAlerts); riskList.addAll(spyAttention);
         for (AppRow r : riskList) {
@@ -1493,7 +1671,7 @@ public class MainActivity extends Activity {
                 + "coleta de dados, não de malware.");
         LinearLayout trCard = card();
         trCard.addView(tv(appsWithTrackers + " de " + userApps.size()
-                + " apps seus têm pelo menos 1 rastreador embutido.", 15, TXT, true));
+                + " apps não-sistema-puro (inclui sistema atualizado) têm pelo menos 1 rastreador embutido.", 15, TXT, true));
         List<Map.Entry<String, Integer>> companies =
                 new ArrayList<>(trackerCompanyCount.entrySet());
         Collections.sort(companies, new Comparator<Map.Entry<String, Integer>>() {
@@ -1556,7 +1734,7 @@ public class MainActivity extends Activity {
         root = tabRoots[2];
         addAppSearch();
         section("Quem tem acesso ao quê",
-                "Apps seus com permissão sensível concedida. Toque num grupo para abrir; "
+                "Apps não-sistema-puro (inclui sistema atualizado) com permissão sensível concedida. Toque num grupo para abrir; "
                 + "toque num app para ir direto às permissões dele.");
         for (String group : GROUPS.keySet()) {
             final List<AppRow> inGroup = new ArrayList<>();
@@ -1731,31 +1909,7 @@ public class MainActivity extends Activity {
         if (!hist.isEmpty()) {
             section("Histórico dos indicadores", "Últimas auditorias neste aparelho (local).");
             LinearLayout histCard = card();
-            int histShown = 0;
-            for (String line : hist.split("\n")) {
-                if (!histExpanded && histShown >= 3) break;
-                histShown++;
-                String[] parts = line.split("\\|");
-                if (parts.length >= 2) {
-                    int v = 0; try { v = Integer.parseInt(parts[1]); } catch (Exception ignored) {}
-                    StringBuilder bar = new StringBuilder();
-                    for (int i = 0; i < v / 5; i++) bar.append("█");
-                    String extraHist = parts.length >= 4
-                            ? "  Priv. " + parts[2] + "  Conf. " + parts[3] + "%" : "";
-                    histCard.addView(tv(parts[0] + "  Seg. " + v + "/100" + extraHist
-                            + "  " + bar,
-                            13, v >= 80 ? ACC : v >= 50 ? WARN : BAD, false));
-                }
-            }
-            if (hist.split("\n").length > 3) {
-                Button more = btnSecondary(histExpanded ? "Ver menos" : "Ver histórico completo");
-                more.setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View v) {
-                        histExpanded = !histExpanded; buildUI(); render();
-                    }
-                });
-                histCard.addView(more);
-            }
+            fillHistory(histCard, hist);
         }
 
         root.addView(tv("\nComo funciona: Segurança e Privacidade começam em 100 e "
@@ -1767,7 +1921,7 @@ public class MainActivity extends Activity {
                 + "sem internet, sem conta, sem coleta. Ausência de sinais não "
                 + "garante ausência de malware.", 12, MUT, false));
         // ----- Apêndice completo .txt (descoberta de bugs) -----
-        rep.append("\n===== RELATÓRIO COMPLETO .TXT (v4.2) =====\n");
+        rep.append("\n===== RELATÓRIO COMPLETO .TXT (v").append(VERSION).append(") =====\n");
         rep.append("Gerado localmente, 100% offline, sem permissão INTERNET.\n");
         rep.append("Aparelho: ").append(Build.MANUFACTURER).append(" ")
            .append(Build.MODEL).append(" • Android ").append(Build.VERSION.RELEASE)
@@ -1780,23 +1934,33 @@ public class MainActivity extends Activity {
            .append(measured).append("/").append(totalChecks).append(")")
            .append(hasScore ? (provisional ? " [provisória]" : "") : " [Sem nota]")
            .append("\n");
-        rep.append("Fórmula Segurança v4.2: 100 − bloqueio(25) − biometria(10) "
+        rep.append("Fórmula Segurança v" + VERSION + ": 100 − bloqueio(25) − biometria(10) "
                 + "− patch(5/10/20) − ADB(10) − dev(5) − acessibilidade"
                 + "(min(12,6×n)) − admin(min(10,10×n)) − notificações"
                 + "(min(8,4×n)) − instalador(min(10,5×n)) − risco contextual "
                 + "independente(min(16, 8×altoIndep + 4×suspeitoIndep + "
-                + "1×atençãoIndep)). Identidade/origem/overlay sem dedução "
-                + "direta (entram só no independente); portas diretas "
-                + "(acessibilidade/admin/notificações/instalador) fora do "
-                + "risco independente — nada conta duas vezes. Origem "
-                + "desconhecida só pontua combinada com outro sinal. "
-                + "Certificado compartilhado entre fabricantes e assinatura "
-                + "de plataforma não provam fabricante. Piso 0.\n");
+                + "1×atençãoIndep)). Portas (acessibilidade/admin/notificações/"
+                + "instalador) deduzem direto só fora de sistema puro e de "
+                + "assinatura compatível (ou com identidade inconsistente) e então "
+                + "saem do independente; porta não deduzida direto fica no "
+                + "independente — nada conta duas vezes nem some. Identidade/"
+                + "origem/overlay/plataforma fora do sistema só no independente. "
+                + "Bônus de app recente (+8) só com parte independente ≥25. "
+                + "Origem desconhecida só pontua combinada com outro sinal. "
+                + "Certificado compartilhado e de plataforma não provam fabricante; "
+                + "fora do sistema e de loja conhecida só a âncora offline Google "
+                + "(certificados embutidos) dá confiança. Piso 0.\n");
+        rep.append("Fórmula Privacidade v" + VERSION + ": 100 − rastreadores(5/10/15 "
+                + "por % de apps) − 5+ empresas(min(10,2×n)) − ID de publicidade"
+                + "(min(5,n)) − localização em 2º plano sem finalidade(min(9,3×n); "
+                + "mapas e mensagens/SMS padrão excluídos) − 2+ permissões "
+                + "incompatíveis(min(10,2×n); exclui finalidade desconhecida e "
+                + "componente de plataforma com assinatura compatível). Piso 0.\n");
         rep.append("Categorias de risco: Informativo <10, Atenção 10–24, "
                 + "Suspeito 25–44, Alto risco ≥45. Evidência confirmada: "
                 + "nunca atribuída offline.\n");
         rep.append("Contagens: apps lidos=").append(apps.size())
-           .append(" apps do usuário=").append(userApps.size())
+           .append(" apps não-sistema-puro=").append(userApps.size())
            .append(" suspeito/alto=").append(spyAlerts.size())
            .append(" atenção=").append(spyAttention.size())
            .append(" identidade inconsistente=").append(inconsistentApps)
@@ -1845,17 +2009,15 @@ public class MainActivity extends Activity {
             for (String pkg : doorPkgs.get(i)) {
                 AppRow r = byPkg.get(pkg);
                 if (pkg.equals(getPackageName())) continue;
-                if (r != null && (r.trustedVendor || r.systemFlag)
-                        && !r.identityInconsistent) continue;
+                if (r != null && !countsAsDirectDoor(r)) continue;
                 rep.append(" ").append(pkg); any = true;
             }
             if (!any) rep.append(" nenhum");
-            rep.append(" | excluídos (assinatura compatível/sistema):");
+            rep.append(" | excluídos (assinatura compatível/sistema puro):");
             any = false;
             for (String pkg : doorPkgs.get(i)) {
                 AppRow r = byPkg.get(pkg);
-                if (r != null && (r.trustedVendor || r.systemFlag)
-                        && !r.identityInconsistent) {
+                if (r != null && !countsAsDirectDoor(r)) {
                     rep.append(" ").append(pkg)
                        .append(" (").append(r.classification).append(")");
                     any = true;
@@ -1867,14 +2029,14 @@ public class MainActivity extends Activity {
         rep.append("Instaladores — contados:");
         boolean anyInst = false;
         for (AppRow r : installers)
-            if (!r.trustedVendor && !KNOWN_STORES.contains(r.pkg)) {
+            if (countsAsDirectDoor(r) && !KNOWN_STORES.contains(r.pkg)) {
                 rep.append(" ").append(r.pkg); anyInst = true;
             }
         if (!anyInst) rep.append(" nenhum");
         rep.append(" | excluídos:");
         anyInst = false;
         for (AppRow r : installers)
-            if (r.trustedVendor || KNOWN_STORES.contains(r.pkg)) {
+            if (!countsAsDirectDoor(r) || KNOWN_STORES.contains(r.pkg)) {
                 rep.append(" ").append(r.pkg).append(" (")
                    .append(KNOWN_STORES.contains(r.pkg)
                            ? "loja conhecida" : r.classification).append(")");
@@ -1966,7 +2128,12 @@ public class MainActivity extends Activity {
                    + "no manifesto não aparece. Sem rede não há detecção "
                    + "comportamental; ausência de sinais não garante ausência "
                    + "de malware. Apps de sistema puro não são pontuados "
-                   + "individualmente (score 0 no apêndice).\n");
+                   + "individualmente nem verificados no AppOps (score 0 no "
+                   + "apêndice). Overlay/uso no modo padrão do AppOps usam a "
+                   + "permissão concedida como reserva. Componente com "
+                   + "assinatura compatível tem risco limitado a 9 e suas "
+                   + "portas não deduzem direto. Âncoras offline cobrem só "
+                   + "os certificados Google embutidos.\n");
         reportText = rep.toString();
         writeReportFile(today);
     }
@@ -2021,17 +2188,55 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Conta só apps sem assinatura compatível e fora do sistema. */
+    /** Conta só apps cujas portas deduzem direto (mesmo predicado do motor). */
     int countUser(List<String> pkgs, Map<String, AppRow> byPkg) {
+        return countDirect(pkgs, byPkg, getPackageName());
+    }
+
+    static int countDirect(List<String> pkgs, Map<String, AppRow> byPkg, String selfPkg) {
         int n = 0;
         for (String p : pkgs) {
+            if (p.equals(selfPkg)) continue;
             AppRow r = byPkg.get(p);
-            if (p.equals(getPackageName())) continue;
-            if (r != null && (r.trustedVendor || r.systemFlag)
-                    && !r.identityInconsistent) continue;
-            n++;
+            if (r != null && !countsAsDirectDoor(r)) continue;
+            n++; // inclui pacote não identificado (r == null): conservador
         }
         return n;
+    }
+
+    /**
+     * F13 (v4.2.1): alternar o histórico redesenha só este cartão — não
+     * refaz a auditoria nem grava nova entrada no SharedPreferences.
+     */
+    void fillHistory(final LinearLayout histCard, final String hist) {
+        histCard.removeAllViews();
+        String[] lines = hist.split("\n");
+        int histShown = 0;
+        for (String line : lines) {
+            if (!histExpanded && histShown >= 3) break;
+            histShown++;
+            String[] parts = line.split("\\|");
+            if (parts.length >= 2) {
+                int v = 0; try { v = Integer.parseInt(parts[1]); } catch (Exception ignored) {}
+                StringBuilder bar = new StringBuilder();
+                for (int i = 0; i < v / 5; i++) bar.append("█");
+                String extraHist = parts.length >= 4
+                        ? "  Priv. " + parts[2] + "  Conf. " + parts[3] + "%" : "";
+                histCard.addView(tv(parts[0] + "  Seg. " + v + "/100" + extraHist
+                        + "  " + bar,
+                        13, v >= 80 ? ACC : v >= 50 ? WARN : BAD, false));
+            }
+        }
+        if (lines.length > 3) {
+            Button more = btnSecondary(histExpanded ? "Ver menos" : "Ver histórico completo");
+            more.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    histExpanded = !histExpanded;
+                    fillHistory(histCard, hist);
+                }
+            });
+            histCard.addView(more);
+        }
     }
 
     Integer patchMonthsOld(String patch) {
