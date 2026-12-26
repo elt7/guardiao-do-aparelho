@@ -59,6 +59,15 @@ na raiz do projeto.
 
 Requer Android 8.0 (API 26) ou superior. APK pequeno, sem bibliotecas.
 
+O GitHub Actions (`.github/workflows/build-release.yml`) compila o APK,
+roda os testes e publica o artefato em todo push para `main`, tag `v*`,
+pull request e disparo manual. Em `main`, tags `v*` e disparo manual, o
+workflow também cria um GitHub Release quando a versão ainda não existe.
+Para assinar sempre com a mesma chave, cadastre o secret de repositório
+`SIGNING_KEYSTORE_B64` com o `debug.keystore` em Base64 (alias
+`androiddebugkey`, senha `android`). Sem esse secret, o CI gera uma chave
+nova a cada execução. Nunca commite o keystore.
+
 ## Família de apps
 
 - [Info do Dispositivo](https://github.com/elt7/info-do-dispositivo) — mostra o aparelho
