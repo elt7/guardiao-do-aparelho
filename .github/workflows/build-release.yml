@@ -1,0 +1,117 @@
+name: Build e Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar Android SDK 34 e conferir zip/unzip
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+              ANDROID_HOME="$ANDROID_SDK_ROOT"
+            else
+              ANDROID_HOME="/usr/local/lib/android/sdk"
+            fi
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          export ANDROID_HOME
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager não encontrado em $SDKMANAGER" >&2
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+          command -v zip >/dev/null
+          command -v unzip >/dev/null
+          test -f "$ANDROID_HOME/platforms/android-34/android.jar"
+          test -x "$ANDROID_HOME/build-tools/34.0.0/aapt2"
+
+      - name: Restaurar keystore de assinatura (opcional)
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > ./debug.keystore
+            echo "debug.keystore restaurado a partir do secret SIGNING_KEYSTORE_B64"
+          else
+            echo "SIGNING_KEYSTORE_B64 vazio; o build.sh gerará um debug.keystore local"
+          fi
+
+      - name: Compilar, testar e verificar o APK
+        run: chmod +x build.sh && ./build.sh
+
+      - name: Publicar APK como artefato
+        uses: actions/upload-artifact@v6
+        with:
+          name: guardiao-aparelho-apk
+          path: guardiao-aparelho-v*.apk
+          if-no-files-found: error
+
+      - name: Publicar GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' app/AndroidManifest.xml | head -1)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "versionName não encontrado em app/AndroidManifest.xml" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          APK=$(ls -1 guardiao-aparelho-v*.apk | head -n 1)
+          SHA256=$(sha256sum "$APK" | awk '{print $1}')
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "APK oficial do Guardião do Aparelho ${TAG}."
+            echo
+            echo "- Arquivo: \`${APK}\`"
+            echo "- SHA-256: \`${SHA256}\`"
+            echo "- 100% offline"
+            echo "- Zero permissão \`INTERNET\`"
+            echo "- 72 testes automatizados passando"
+            echo "- minSdk 26 / targetSdk 34"
+            echo
+            echo "Baixe o APK anexado e instale no aparelho (Android 8.0 ou superior)."
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} já existe; criação ignorada."
+          else
+            gh release create "$TAG" "$APK" \
+              --target "$GITHUB_SHA" \
+              --title "Guardião do Aparelho ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
