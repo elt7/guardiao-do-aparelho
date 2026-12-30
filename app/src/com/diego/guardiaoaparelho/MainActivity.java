@@ -62,6 +62,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.CancellationException;
 
 /**
  * Guardião do Aparelho — auditor de privacidade 100% offline.
@@ -158,7 +163,7 @@ public class MainActivity extends Activity {
         String pkg, label, installer;
         boolean system, sideload;
         long firstInstall;
-        int sensitiveCount;
+        int uid, sensitiveCount;
         Set<String> grantedGroups = new HashSet<>();
         Set<String> requestedPerms = new HashSet<>();
         Set<String> trackers = new HashSet<>();
@@ -217,13 +222,19 @@ public class MainActivity extends Activity {
     }
 
     LinearLayout root;
-    boolean firstResume = true;
+    private final ExecutorService auditWorker = Executors.newSingleThreadExecutor();
+    private Future<?> pending;
+    private int generation;
+    private Audit displayed;
+    private String detailPackage;
+    private String searchText = "";
+    private String pendingExport, pendingFile;
     String reportText = "";
     String reportFileName = "guardiao-auditoria.txt";
-    boolean lastInstallerReadFailed = false;
     // Navegação (Etapa 2): 0 Início, 1 Ameaças, 2 Apps, 3 Aparelho
     int currentTab = 0;
     boolean detailOpen = false;
+    private final Runnable[] tabBuilders = new Runnable[4];
     ScrollView[] tabScrolls = new ScrollView[4];
     LinearLayout[] tabRoots = new LinearLayout[4];
     int[] tabScrollY = new int[4];
@@ -236,9 +247,6 @@ public class MainActivity extends Activity {
             admins = new ArrayList<>();
     Set<String> overlayPkgs = new HashSet<>(), installerPkgs = new HashSet<>(),
             usagePkgs = new HashSet<>();
-    boolean appsLoadFailed = false;
-    int skippedPackages = 0;
-    int appOpsFailures = 0;
     List<Check> lastChecks = new ArrayList<>();
 
     int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
@@ -290,9 +298,18 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        buildUI();
-        render();
+        if (b != null) pendingFile = b.getString("pendingFile");
+        TextView loading = tv("Guardião do Aparelho", 26, TXT, true);
+        loading.setBackgroundColor(BG);
+        loading.setGravity(Gravity.CENTER);
+        setContentView(loading);
     }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        // O relatório pode ultrapassar o limite de tamanho do Bundle.
+        if (pendingFile != null) state.putString("pendingFile", pendingFile);
+    }
+
     @Override public void onBackPressed() {
         if (detailOpen) { detailOpen = false; render(); }
         else if (currentTab != 0) { currentTab = 0; render(); }
@@ -300,18 +317,60 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
-        // Ao voltar das configurações, refaz a auditoria com os dados novos
-        if (firstResume) { firstResume = false; return; }
-        buildUI();
-        render();
+        requestAudit(false);
+    }
+
+    @Override protected void onPause() {
+        generation++;
+        if (pending != null) pending.cancel(true);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        auditWorker.shutdownNow();
+        super.onDestroy();
+    }
+
+    // Somente a thread principal publica resultados e altera Views.
+    private void requestAudit(boolean manual) {
+        if (pending != null && !pending.isDone()) pending.cancel(true);
+        final int ticket = ++generation;
+        final Audit previous = displayed;
+        pending = auditWorker.submit(() -> {
+            try {
+                Audit result = collectAudit();
+                if (!manual && result.sameReadings(previous)) return;
+                runOnUiThread(() -> {
+                    if (ticket != generation || isFinishing() || isDestroyed()) return;
+                    displayed = result;
+                    buildUI(result);
+                    if (detailOpen && byPkg.containsKey(detailPackage)) showDetail(detailPackage);
+                    else render();
+                });
+            } catch (CancellationException ignored) {
+                // A tela saiu de primeiro plano ou há uma solicitação mais nova.
+            } catch (RuntimeException failure) {
+                runOnUiThread(() -> {
+                    if (ticket != generation || isFinishing() || isDestroyed()) return;
+                    if (displayed == null) {
+                        Button retry = btn("Auditar de novo");
+                        retry.setOnClickListener(v -> requestAudit(true));
+                        setContentView(retry);
+                    }
+                    Toast.makeText(this, "Não consegui concluir a auditoria", Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    private static void checkCancelled() {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
     }
 
     // ---------- leitura do sistema ----------
 
-    List<AppRow> loadApps() {
+    private List<AppRow> loadApps(Audit result) {
         List<AppRow> out = new ArrayList<>();
-        appsLoadFailed = false;
-        skippedPackages = 0;
         PackageManager pm = getPackageManager();
         List<PackageInfo> pkgs;
         try {
@@ -323,11 +382,13 @@ public class MainActivity extends Activity {
             else
                 flags |= PackageManager.GET_SIGNATURES;
             pkgs = pm.getInstalledPackages(flags);
-        } catch (Exception e) { appsLoadFailed = true; return out; }
+        } catch (Exception e) { result.appsLoadFailed = true; return out; }
         for (PackageInfo pi : pkgs) {
-            if (pi.applicationInfo == null) { skippedPackages++; continue; }
+            checkCancelled();
+            if (pi.applicationInfo == null) { result.skippedPackages++; continue; }
             AppRow r = new AppRow();
             r.pkg = pi.packageName;
+            r.uid = pi.applicationInfo.uid;
             r.label = String.valueOf(pm.getApplicationLabel(pi.applicationInfo));
             r.systemFlag = (pi.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
             r.updatedSystem = (pi.applicationInfo.flags
@@ -338,8 +399,7 @@ public class MainActivity extends Activity {
             r.category = pi.applicationInfo.category;
             fillSignerHashes(pi, r);
             r.firstInstall = pi.firstInstallTime;
-            r.installer = installerOf(pi.packageName);
-            r.installerReadFailed = lastInstallerReadFailed;
+            r.installer = installerOf(pm, r);
             r.enabled = pi.applicationInfo.enabled;
             r.activityCount = pi.activities == null ? 0 : pi.activities.length;
             r.serviceCount = pi.services == null ? 0 : pi.services.length;
@@ -633,14 +693,13 @@ public class MainActivity extends Activity {
                 && !r.trustedVendor;
     }
 
-    String installerOf(String pkg) {
-        lastInstallerReadFailed = false;
+    private String installerOf(PackageManager pm, AppRow r) {
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                return getPackageManager().getInstallSourceInfo(pkg).getInstallingPackageName();
+                return pm.getInstallSourceInfo(r.pkg).getInstallingPackageName();
             }
-            return getPackageManager().getInstallerPackageName(pkg);
-        } catch (Exception e) { lastInstallerReadFailed = true; return null; }
+            return pm.getInstallerPackageName(r.pkg);
+        } catch (Exception e) { r.installerReadFailed = true; return null; }
     }
 
     boolean isSystemPkg(String pkg, Map<String, AppRow> byPkg) {
@@ -669,12 +728,11 @@ public class MainActivity extends Activity {
     }
 
     /** null = NÃO VERIFICADO (AppOps falhou), nunca "não permitido" disfarçado. */
-    Boolean appOpAllowed(String op, AppRow r, String fallbackPerm) {
+    Boolean appOpAllowed(Audit result, String op, AppRow r, String fallbackPerm) {
         try {
             AppOpsManager ao = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
-            int uid = getPackageManager().getApplicationInfo(r.pkg, 0).uid;
-            return opAllowedFromMode(ao.checkOpNoThrow(op, uid, r.pkg), r, fallbackPerm);
-        } catch (Exception e) { appOpsFailures++; return null; }
+            return opAllowedFromMode(ao.checkOpNoThrow(op, r.uid, r.pkg), r, fallbackPerm);
+        } catch (Exception e) { result.appOpsFailures++; return null; }
     }
 
     /**
@@ -1312,19 +1370,58 @@ public class MainActivity extends Activity {
         return c;
     }
 
-    void buildUI() {
-        // Preserva rolagem de cada aba entre auditorias
-        for (int i = 0; i < 4; i++)
-            if (tabScrolls[i] != null) tabScrollY[i] = tabScrolls[i].getScrollY();
-        newTabRoot(0, null, null);
-        newTabRoot(1, "Ameaças", "Sinais de espião e rastreadores embutidos nos seus apps.");
-        newTabRoot(2, "Apps", "Quem tem acesso ao quê, apps fora da loja e instalações recentes.");
-        newTabRoot(3, "Aparelho", "Portas abertas, apps padrão e saúde do aparelho.");
-        root = tabRoots[0];
+    // Cada coleta possui suas próprias listas. Depois da publicação, são somente leitura.
+    static final class Audit {
+        final long cutoff = System.currentTimeMillis() - 30L * 86400000L;
+        boolean appsLoadFailed, accVerified, adminsVerified, notifVerified;
+        int skippedPackages, appOpsFailures;
+        List<AppRow> apps, userApps, overlay, installers, spyAlerts, spyAttention, sideloaded, unknownOrigin;
+        Map<String, AppRow> byPkg;
+        List<String> accessibility, notifListeners, admins;
+        Set<String> overlayPkgs, installerPkgs, usagePkgs;
+        Map<String, String> defaultPkgs;
+        Map<String, Integer> trackerCompanyCount;
+        int inconsistentApps, unverifiedOrigin;
+        Boolean lockSecure, biometric, vpn;
+        String patch, verifiedBoot, flashLocked, dnsMode, dnsHost;
+        Integer patchMonths, adb, devOpts;
+        ScoreResult sr;
 
-        List<AppRow> apps = loadApps();
-        byPkg = new HashMap<>();
-        userApps = new ArrayList<>();
+        // Compare as entradas, não apenas as notas: uma troca de permissão pode
+        // mudar o relatório mesmo quando a pontuação continua igual.
+        private List<?> readings() {
+            return Arrays.asList(appsLoadFailed, skippedPackages, appOpsFailures,
+                    accVerified, adminsVerified, notifVerified, accessibility, admins,
+                    notifListeners, overlayPkgs, installerPkgs, usagePkgs, defaultPkgs,
+                    lockSecure, biometric, patch, patchMonths, adb, devOpts, verifiedBoot,
+                    flashLocked, dnsMode, dnsHost, vpn);
+        }
+
+        private static List<?> inputs(AppRow r) {
+            return Arrays.asList(r.pkg, r.label, r.installer, r.installerReadFailed,
+                    r.systemFlag, r.updatedSystem, r.enabled, r.category, r.firstInstall,
+                    r.activityCount, r.serviceCount, r.hiddenIcon, r.requestedPerms,
+                    r.grantedPerms, r.trackers, r.signerHashes, r.signerHistoryHashes,
+                    r.spyScore, r.spyReasons);
+        }
+
+        boolean sameReadings(Audit previous) {
+            if (previous == null || !readings().equals(previous.readings())
+                    || apps.size() != previous.apps.size()) return false;
+            for (int i = 0; i < apps.size(); i++) {
+                AppRow row = apps.get(i), old = previous.apps.get(i);
+                if ((row.firstInstall >= cutoff) != (old.firstInstall >= previous.cutoff)
+                        || !inputs(row).equals(inputs(old))) return false;
+            }
+            return true;
+        }
+    }
+
+    private Audit collectAudit() {
+        Audit result = new Audit();
+        List<AppRow> apps = loadApps(result);
+        Map<String, AppRow> byPkg = new HashMap<>();
+        List<AppRow> userApps = new ArrayList<>();
         for (AppRow r : apps) {
             byPkg.put(r.pkg, r);
             if (!r.system && !r.pkg.equals(getPackageName())) userApps.add(r);
@@ -1343,14 +1440,14 @@ public class MainActivity extends Activity {
         }
 
         // Portas abertas — null = NÃO VERIFICADO, nunca "nenhum"
-        accessibility = secureComponents(
+        List<String> accessibility = secureComponents(
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         boolean accVerified = accessibility != null;
         if (!accVerified) accessibility = new ArrayList<>();
-        notifListeners = secureComponents("enabled_notification_listeners");
+        List<String> notifListeners = secureComponents("enabled_notification_listeners");
         boolean notifVerified = notifListeners != null;
         if (!notifVerified) notifListeners = new ArrayList<>();
-        admins = new ArrayList<>();
+        List<String> admins = new ArrayList<>();
         boolean adminsVerified = true;
         try {
             DevicePolicyManager dpm =
@@ -1360,27 +1457,29 @@ public class MainActivity extends Activity {
                 if (!admins.contains(cn.getPackageName())) admins.add(cn.getPackageName());
         } catch (Exception e) { adminsVerified = false; }
         List<AppRow> overlay = new ArrayList<>(), installers = new ArrayList<>();
-        overlayPkgs = new HashSet<>(); installerPkgs = new HashSet<>();
-        usagePkgs = new HashSet<>();
-        appOpsFailures = 0;
+        Set<String> overlayPkgs = new HashSet<>(), installerPkgs = new HashSet<>();
+        Set<String> usagePkgs = new HashSet<>();
+
         for (AppRow r : userApps) {
+            checkCancelled();
             // F8: MODE_DEFAULT cai na permissão concedida (overlay/uso)
-            if (Boolean.TRUE.equals(appOpAllowed(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+            if (Boolean.TRUE.equals(appOpAllowed(result, AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
                     r, "android.permission.SYSTEM_ALERT_WINDOW"))) {
                 overlay.add(r); overlayPkgs.add(r.pkg); }
-            if (Boolean.TRUE.equals(appOpAllowed(
+            if (Boolean.TRUE.equals(appOpAllowed(result,
                     "android:request_install_packages", r, null))) {
                 installers.add(r); installerPkgs.add(r.pkg); }
-            if (Boolean.TRUE.equals(appOpAllowed(AppOpsManager.OPSTR_GET_USAGE_STATS,
+            if (Boolean.TRUE.equals(appOpAllowed(result, AppOpsManager.OPSTR_GET_USAGE_STATS,
                     r, "android.permission.PACKAGE_USAGE_STATS")))
                 usagePkgs.add(r.pkg);
         }
-        boolean appOpsVerified = appOpsFailures == 0;
+
         // Risco contextual + trackers (privacidade, não malware)
         List<AppRow> spyAlerts = new ArrayList<>(), spyAttention = new ArrayList<>();
         int inconsistentApps = 0;
         Map<String, Integer> trackerCompanyCount = new HashMap<>();
         for (AppRow r : userApps) {
+            checkCancelled();
             scoreSpy(r, accessibility, notifListeners, admins,
                     overlayPkgs, installerPkgs, usagePkgs);
             if ("Suspeito".equals(r.riskCategory)
@@ -1430,6 +1529,7 @@ public class MainActivity extends Activity {
         List<AppRow> sideloaded = new ArrayList<>(), unknownOrigin = new ArrayList<>();
         int unverifiedOrigin = 0, unknownScored = 0;
         for (AppRow r : userApps) {
+            checkCancelled();
             if (r.sideload) sideloaded.add(r);
             if ("desconhecida".equals(r.originKind)) {
                 unknownOrigin.add(r);
@@ -1456,7 +1556,7 @@ public class MainActivity extends Activity {
         Boolean bootState = verifiedBoot != null ? "green".equals(verifiedBoot)
                 : flashLocked != null ? "1".equals(flashLocked) : null;
         ScoreInput si = new ScoreInput();
-        si.appsLoadFailed = appsLoadFailed; si.appsRead = apps.size();
+        si.appsLoadFailed = result.appsLoadFailed; si.appsRead = apps.size();
         si.lockSecure = lockSecure; si.biometric = biometric; si.patchMonths = patchMonths;
         si.adb = adb; si.devOpts = devOpts; si.vpn = vpn; si.dnsMode = dnsMode;
         si.bootState = bootState;
@@ -1464,12 +1564,90 @@ public class MainActivity extends Activity {
         si.notifVerified = notifVerified;
         si.accUser = accUser; si.adminUser = adminUser; si.notifUser = notifUser;
         si.installersCounted = installersCounted; si.overlayCount = overlay.size();
-        si.usageCount = usagePkgs.size(); si.appOpsFailures = appOpsFailures;
+        si.usageCount = usagePkgs.size(); si.appOpsFailures = result.appOpsFailures;
         si.unknownOrigin = unknownOrigin.size(); si.unknownScored = unknownScored;
         si.unverifiedOrigin = unverifiedOrigin;
         si.spyAlerts = spyAlerts.size(); si.spyAttention = spyAttention.size();
         si.userApps = userApps;
         ScoreResult sr = computeScores(si);
+        result.accVerified = accVerified;
+        result.adminsVerified = adminsVerified;
+        result.notifVerified = notifVerified;
+        result.apps = apps;
+        result.userApps = userApps;
+        result.overlay = overlay;
+        result.installers = installers;
+        result.spyAlerts = spyAlerts;
+        result.spyAttention = spyAttention;
+        result.sideloaded = sideloaded;
+        result.unknownOrigin = unknownOrigin;
+        result.byPkg = byPkg;
+        result.accessibility = accessibility;
+        result.notifListeners = notifListeners;
+        result.admins = admins;
+        result.overlayPkgs = overlayPkgs;
+        result.installerPkgs = installerPkgs;
+        result.usagePkgs = usagePkgs;
+        result.defaultPkgs = defaultPkgs;
+        result.trackerCompanyCount = trackerCompanyCount;
+        result.inconsistentApps = inconsistentApps;
+        result.unverifiedOrigin = unverifiedOrigin;
+        result.lockSecure = lockSecure;
+        result.biometric = biometric;
+        result.vpn = vpn;
+        result.patch = patch;
+        result.verifiedBoot = verifiedBoot;
+        result.flashLocked = flashLocked;
+        result.dnsMode = dnsMode;
+        result.dnsHost = dnsHost;
+        result.patchMonths = patchMonths;
+        result.adb = adb;
+        result.devOpts = devOpts;
+        result.sr = sr;
+        return result;
+    }
+
+    private void buildUI(Audit data) {
+        // Preserva rolagem de cada aba entre auditorias
+        for (int i = 0; i < 4; i++)
+            if (tabScrolls[i] != null) tabScrollY[i] = tabScrolls[i].getScrollY();
+        newTabRoot(0, null, null);
+        Arrays.fill(tabScrolls, 1, tabScrolls.length, null);
+        Arrays.fill(tabRoots, 1, tabRoots.length, null);
+        root = tabRoots[0];
+
+        List<AppRow> apps = data.apps;
+        userApps = data.userApps;
+        List<AppRow> overlay = data.overlay;
+        List<AppRow> installers = data.installers;
+        List<AppRow> spyAlerts = data.spyAlerts;
+        List<AppRow> spyAttention = data.spyAttention;
+        List<AppRow> sideloaded = data.sideloaded;
+        List<AppRow> unknownOrigin = data.unknownOrigin;
+        byPkg = data.byPkg;
+        accessibility = data.accessibility;
+        notifListeners = data.notifListeners;
+        admins = data.admins;
+        overlayPkgs = data.overlayPkgs;
+        installerPkgs = data.installerPkgs;
+        usagePkgs = data.usagePkgs;
+        Map<String, String> defaultPkgs = data.defaultPkgs;
+        Map<String, Integer> trackerCompanyCount = data.trackerCompanyCount;
+        int inconsistentApps = data.inconsistentApps;
+        int unverifiedOrigin = data.unverifiedOrigin;
+        Boolean lockSecure = data.lockSecure;
+        Boolean biometric = data.biometric;
+        Boolean vpn = data.vpn;
+        String patch = data.patch;
+        String verifiedBoot = data.verifiedBoot;
+        String flashLocked = data.flashLocked;
+        String dnsMode = data.dnsMode;
+        String dnsHost = data.dnsHost;
+        Integer patchMonths = data.patchMonths;
+        Integer adb = data.adb;
+        Integer devOpts = data.devOpts;
+        ScoreResult sr = data.sr;
+        int skippedPackages = data.skippedPackages;
         List<Check> checks = sr.checks;
         lastChecks = checks;
         int measured = sr.measured, totalChecks = sr.totalChecks, reliability = sr.reliability;
@@ -1540,7 +1718,7 @@ public class MainActivity extends Activity {
         LinearLayout btnRow = new LinearLayout(this);
         Button refresh = btn("Auditar de novo");
         refresh.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { buildUI(); render(); }
+            public void onClick(View v) { requestAudit(true); }
         });
         btnRow.addView(refresh);
         Button share = btnSecondary("Compartilhar .txt");
@@ -1557,8 +1735,11 @@ public class MainActivity extends Activity {
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("text/plain");
                 i.putExtra(Intent.EXTRA_TITLE, reportFileName);
+                pendingExport = reportText;
+                pendingFile = reportFileName;
                 try { startActivityForResult(i, 4101); }
                 catch (Exception e) {
+                    pendingExport = pendingFile = null;
                     Toast.makeText(MainActivity.this,
                             "Não consegui abrir o seletor de arquivos",
                             Toast.LENGTH_SHORT).show();
@@ -1634,23 +1815,10 @@ public class MainActivity extends Activity {
         for (Check c : checks) rep.append("• ").append(c.name).append(": ")
                 .append(c.state).append(" — ").append(c.detail).append("\n");
 
-        // ----- Alertas de espião -----
-        root = tabRoots[1];
-        section("Risco contextual dos apps",
-                "Informativo, Atenção, Suspeito e Alto risco — pela combinação de "
-                + "poderes, finalidade e identidade. Sinal não é prova de malware, "
-                + "e 'evidência confirmada' nunca é afirmada sem prova verificável.");
-        LinearLayout spyCard = card();
-        if (spyAlerts.isEmpty() && spyAttention.isEmpty())
-            spyCard.addView(tv("Nenhum app não-sistema-puro acima de Informativo. ✅", 14, ACC, false));
+        // O relatório é completo mesmo quando nenhuma das outras abas foi aberta.
         List<AppRow> riskList = new ArrayList<>();
         riskList.addAll(spyAlerts); riskList.addAll(spyAttention);
         for (AppRow r : riskList) {
-            StringBuilder why = new StringBuilder();
-            for (String w : r.spyReasons) why.append("\n   • ").append(w);
-            spyCard.addView(appRowView(r, r.riskCategory + " (" + r.spyScore
-                    + ") • " + r.classification + " • origem: " + r.originKind
-                    + why + "\n   → " + r.recommendation));
             rep.append(r.riskCategory).append(": ").append(r.label)
                .append(" (").append(r.pkg).append(") risco ").append(r.spyScore)
                .append(" • ").append(r.classification)
@@ -1662,16 +1830,6 @@ public class MainActivity extends Activity {
             for (String w : r.spyReasons) rep.append("\n   • ").append(w);
             rep.append("\n  Recomendação: ").append(r.recommendation).append("\n");
         }
-
-        // ----- Teste de trackers -----
-        section("Trackers das grandes empresas (privacidade)",
-                "Varredura offline das assinaturas de SDKs embutidas nos seus apps "
-                + "(sem internet: lido do manifesto de cada app, estilo Exodus). "
-                + "Presença = código da empresa dentro do app. Indicador de "
-                + "coleta de dados, não de malware.");
-        LinearLayout trCard = card();
-        trCard.addView(tv(appsWithTrackers + " de " + userApps.size()
-                + " apps não-sistema-puro (inclui sistema atualizado) têm pelo menos 1 rastreador embutido.", 15, TXT, true));
         List<Map.Entry<String, Integer>> companies =
                 new ArrayList<>(trackerCompanyCount.entrySet());
         Collections.sort(companies, new Comparator<Map.Entry<String, Integer>>() {
@@ -1679,63 +1837,20 @@ public class MainActivity extends Activity {
                 return b.getValue() - a.getValue();
             }
         });
-        if (companies.isEmpty())
-            trCard.addView(tv("Nenhuma assinatura conhecida encontrada. ✅", 14, ACC, false));
-        for (Map.Entry<String, Integer> e : companies)
-            trCard.addView(tv("• " + e.getKey() + " — em " + e.getValue() + " app(s)",
-                    14, TXT, false));
         rep.append("Trackers: ").append(appsWithTrackers).append("/").append(userApps.size())
            .append(" apps com rastreador\n");
         for (Map.Entry<String, Integer> e : companies)
             rep.append("  ").append(e.getKey()).append(": ").append(e.getValue()).append("\n");
-        List<AppRow> byTrackers = new ArrayList<>(userApps);
-        Collections.sort(byTrackers, new Comparator<AppRow>() {
-            public int compare(AppRow a, AppRow b) {
-                return b.trackers.size() - a.trackers.size();
-            }
-        });
-        trCard.addView(tv("\nApps com mais rastreadores (toque para abrir):", 14, MUT, true));
-        int shown = 0;
-        for (AppRow r : byTrackers) {
-            if (r.trackers.isEmpty() || shown >= 10) break;
-            StringBuilder names = new StringBuilder();
-            for (String t : r.trackers) {
-                if (names.length() > 0) names.append(", ");
-                names.append(t);
-            }
-            trCard.addView(appRowView(r, r.trackers.size() + " rastreador(es): " + names));
-            shown++;
-        }
-        trCard.addView(tv("Limite honesto: assinatura conhecida detecta SDK embutido; "
-                + "rastreador próprio ou ofuscado pode não aparecer. Sem nota ≠ limpo.",
-                12, MUT, false));
-
-        // ----- Apps padrão -----
-        root = tabRoots[3];
-        section("Apps padrão do aparelho",
-                "Quem lê suas mensagens e ligações por padrão. Confira se reconhece.");
-        LinearLayout defCard = card();
         String[][] roles = {
                 {"sms", "💬 SMS padrão"}, {"dialer", "📞 Telefone padrão"},
                 {"browser", "🌐 Navegador padrão"}, {"assistant", "🎙️ Assistente padrão"},
                 {"home", "🏠 Tela inicial padrão"}};
         for (String[] role : roles) {
             String holder = defaultPkgs.get(role[0]);
-            defCard.addView(tv(role[1] + ": " + (holder == null ? "Sem nota"
-                    : "(nenhum)".equals(holder) ? "(nenhum)"
-                    : labelOf(holder, byPkg) + " (" + holder + ")"), 14, TXT, false));
             if (holder != null && !"(nenhum)".equals(holder))
                 rep.append(role[1]).append(": ").append(holder).append("\n");
         }
-        defCard.addView(openBtn("Abrir apps padrão",
-                Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
-
-        // ----- Quem tem acesso ao quê -----
-        root = tabRoots[2];
-        addAppSearch();
-        section("Quem tem acesso ao quê",
-                "Apps não-sistema-puro (inclui sistema atualizado) com permissão sensível concedida. Toque num grupo para abrir; "
-                + "toque num app para ir direto às permissões dele.");
+        Map<String, List<AppRow>> groups = new LinkedHashMap<>();
         for (String group : GROUPS.keySet()) {
             final List<AppRow> inGroup = new ArrayList<>();
             for (AppRow r : userApps) if (r.grantedGroups.contains(group)) inGroup.add(r);
@@ -1745,83 +1860,13 @@ public class MainActivity extends Activity {
                 }
             });
             rep.append(group).append(": ").append(inGroup.size()).append(" app(s)\n");
-            LinearLayout c = card();
-            final LinearLayout body = new LinearLayout(this);
-            body.setOrientation(LinearLayout.VERTICAL);
-            final boolean open0 = expandedGroups.contains(group);
-            body.setVisibility(open0 ? View.VISIBLE : View.GONE);
-            final TextView head = tv(group + " — " + inGroup.size() + " app(s)  "
-                    + (open0 ? "▾" : "▸"), 16, TXT, true);
-            final String groupName = group;
-            final int groupCount = inGroup.size();
-            head.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    boolean open = body.getVisibility() != View.VISIBLE;
-                    body.setVisibility(open ? View.VISIBLE : View.GONE);
-                    if (open) expandedGroups.add(groupName);
-                    else expandedGroups.remove(groupName);
-                    head.setText(groupName + " — " + groupCount + " app(s)  "
-                            + (open ? "▾" : "▸"));
-                }
-            });
-            c.addView(head);
-            if (inGroup.isEmpty())
-                body.addView(tv("Nenhum app seu com essa permissão. ✅", 13, MUT, false));
-            for (AppRow r : inGroup) {
-                String extra = !r.unexpectedGroups.isEmpty()
-                        ? "⚠️ incompatível com " + r.purpose + ": "
-                          + joinGroups(r.unexpectedGroups)
-                        : r.sensitiveCount > 0
-                          ? r.sensitiveCount + " grupo(s) sensível(is), "
-                            + "compatível(is) com " + r.purpose : null;
-                if (r.bgLocation) extra = (extra == null ? "" : extra + "\n   ")
-                        + "📍 localização em segundo plano (o tempo todo)";
-                else if (r.preciseLocation && group.startsWith("📍"))
-                    extra = (extra == null ? "" : extra + "\n   ")
-                            + "📍 localização precisa (GPS)";
-                body.addView(appRowView(r, extra));
-            }
-            c.addView(body);
+            groups.put(group, inGroup);
         }
-
-        // ----- Portas abertas -----
-        root = tabRoots[3];
-        section("Portas abertas",
-                "Poderes especiais que quase ninguém confere. Confira se você reconhece cada um.");
-        doorCard("♿ Acessibilidade ativa",
-                "Pode ler a tela e tocar por você — caminho clássico de app espião.",
-                accessibility, byPkg, Settings.ACTION_ACCESSIBILITY_SETTINGS, rep);
-        doorCard("👑 Administradores do dispositivo",
-                "Podem impedir desinstalação e apagar o aparelho.",
-                admins, byPkg, "android.settings.DEVICE_ADMIN_SETTINGS", rep);
-        doorCard("🔔 Ouvintes de notificação",
-                "Leem suas notificações, inclusive códigos de banco.",
-                notifListeners, byPkg, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS, rep);
-
-        LinearLayout overlayCard = card();
-        overlayCard.addView(tv("🪟 Aparecer sobre outros apps — " + overlay.size()
-                + " app(s)", 16, TXT, true));
-        overlayCard.addView(tv("Overlay pode desenhar telas falsas por cima de outros apps.",
-                13, MUT, false));
-        for (AppRow r : overlay) overlayCard.addView(appRowView(r, null));
-        overlayCard.addView(openBtn("Abrir configurações de overlay",
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+        rep.append("♿ Acessibilidade ativa: ").append(accessibility.size()).append("\n");
+        rep.append("👑 Administradores do dispositivo: ").append(admins.size()).append("\n");
+        rep.append("🔔 Ouvintes de notificação: ").append(notifListeners.size()).append("\n");
         rep.append("Overlay: ").append(overlay.size()).append(" app(s)\n");
-
-        LinearLayout installCard = card();
-        installCard.addView(tv("📦 Podem instalar outros apps — " + installers.size()
-                + " app(s)", 16, TXT, true));
-        installCard.addView(tv("Fontes desconhecidas liberadas por app.", 13, MUT, false));
-        for (AppRow r : installers) installCard.addView(appRowView(r, null));
-        installCard.addView(openBtn("Abrir configurações de instalação",
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES));
         rep.append("Instalar apps: ").append(installers.size()).append(" app(s)\n");
-
-        LinearLayout netCard = card();
-        netCard.addView(tv("🌐 VPN e DNS privado", 16, TXT, true));
-        netCard.addView(tv("VPN: " + (vpn == null ? "Sem nota (não consegui medir)"
-                : vpn ? "ativa (interface de túnel detectada)" : "nenhuma detectada"),
-                14, TXT, false));
         String dnsText;
         if (dnsMode == null) dnsText = "Sem nota (aparelho não expôs)";
         else if ("hostname".equals(dnsMode))
@@ -1829,81 +1874,226 @@ public class MainActivity extends Activity {
         else if ("opportunistic".equals(dnsMode)) dnsText = "automático";
         else if ("off".equals(dnsMode)) dnsText = "desligado";
         else dnsText = dnsMode;
-        netCard.addView(tv("DNS privado: " + dnsText, 14, TXT, false));
-        netCard.addView(openBtn("Abrir DNS privado",
-                "android.settings.PRIVATE_DNS_SETTINGS"));
         rep.append("VPN: ").append(vpn == null ? "Sem nota" : vpn ? "ativa" : "nenhuma")
            .append(" • DNS privado: ").append(dnsText).append("\n");
-
-        // ----- Fora da loja / recentes -----
-        root = tabRoots[2];
-        section("Apps fora da Play Store",
-                "Instalados por outro caminho (APK, outra loja). É onde mora app modificado — "
-                + "confira se você reconhece todos.");
-        LinearLayout sideCard = card();
-        if (sideloaded.isEmpty())
-            sideCard.addView(tv("Nenhum. Todos os seus apps vieram da Play Store. ✅",
-                    14, TXT, false));
-        for (AppRow r : sideloaded)
-            sideCard.addView(appRowView(r, "instalador: "
-                    + (r.installer == null ? "desconhecido" : labelOf(r.installer, byPkg)
-                       + " (" + r.installer + ")")));
         rep.append("Fora da Play Store: ").append(sideloaded.size()).append(" app(s)\n");
-
-        long cutoff = System.currentTimeMillis() - 30L * 24 * 3600 * 1000;
-        List<AppRow> recent = new ArrayList<>();
-        for (AppRow r : userApps) if (r.firstInstall >= cutoff) recent.add(r);
-        Collections.sort(recent, new Comparator<AppRow>() {
-            public int compare(AppRow a, AppRow b) {
-                return Long.compare(b.firstInstall, a.firstInstall);
-            }
-        });
-        section("Instalados nos últimos 30 dias", null);
-        LinearLayout recentCard = card();
-        if (recent.isEmpty())
-            recentCard.addView(tv("Nenhum app novo no último mês.", 14, TXT, false));
-        SimpleDateFormat df = new SimpleDateFormat("dd/MM/yyyy",
-                Locale.forLanguageTag("pt-BR"));
-        for (AppRow r : recent)
-            recentCard.addView(appRowView(r, "instalado em "
-                    + df.format(new Date(r.firstInstall))));
-
-        // ----- Saúde do aparelho / checklist -----
-        root = tabRoots[3];
-        section("Saúde do aparelho",
-                "Checklist com atalho direto pra tela certa das configurações.");
-        LinearLayout health = card();
-        checkRow(health, lockSecure == null ? null : lockSecure,
-                "Bloqueio de tela seguro (PIN, padrão ou senha)",
-                lockSecure == null ? "Sem nota" : lockSecure ? "ativo" : "NÃO ativo",
-                Settings.ACTION_SECURITY_SETTINGS);
-        checkRow(health, biometric,
-                "Biometria cadastrada (digital ou rosto)",
-                biometric == null ? "Sem nota" : biometric ? "cadastrada" : "não cadastrada",
-                Settings.ACTION_SECURITY_SETTINGS);
-        checkRow(health, patchMonths == null ? null : patchMonths <= 3,
-                "Patch de segurança: " + (patch != null ? patch : "Sem nota"),
-                patchMonths == null ? "Sem nota"
-                        : patchMonths == 0 ? "deste mês"
-                        : "há " + patchMonths + (patchMonths == 1 ? " mês" : " meses"),
-                Settings.ACTION_DEVICE_INFO_SETTINGS);
-        checkRow(health, adb == null ? null : adb == 0, "Depuração USB",
-                adb == null ? "NÃO VERIFICADO" : adb == 1 ? "LIGADA" : "desligada",
-                Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
-        checkRow(health, devOpts == null ? null : devOpts == 0, "Opções de desenvolvedor",
-                devOpts == null ? "NÃO VERIFICADO" : devOpts == 1 ? "ligadas" : "desligadas",
-                Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
-        Boolean bootOk = null;
-        if (verifiedBoot != null) bootOk = "green".equals(verifiedBoot);
-        else if (flashLocked != null) bootOk = "1".equals(flashLocked);
-        checkRow(health, bootOk, "Boot verificado / bootloader travado",
-                bootOk == null ? "Sem nota (aparelho não expôs)"
-                        : bootOk ? "verificado" : "ATENÇÃO: " + verifiedBoot,
-                Settings.ACTION_DEVICE_INFO_SETTINGS);
         rep.append("Patch: ").append(patch != null ? patch : "Sem nota")
            .append(" • Bloqueio: ").append(lockSecure == null ? "Sem nota" : lockSecure)
            .append(" • USB debug: ").append(adb == null ? "NÃO VERIFICADO"
                         : adb == 1 ? "ligada" : "desligada").append("\n");
+
+        tabBuilders[1] = () -> {
+            newTabRoot(1, "Ameaças", "Sinais de espião e rastreadores embutidos nos seus apps.");
+            // ----- Alertas de espião -----
+            root = tabRoots[1];
+            section("Risco contextual dos apps",
+                    "Informativo, Atenção, Suspeito e Alto risco — pela combinação de "
+                    + "poderes, finalidade e identidade. Sinal não é prova de malware, "
+                    + "e 'evidência confirmada' nunca é afirmada sem prova verificável.");
+            LinearLayout spyCard = card();
+            if (spyAlerts.isEmpty() && spyAttention.isEmpty())
+                spyCard.addView(tv("Nenhum app não-sistema-puro acima de Informativo. ✅", 14, ACC, false));
+            for (AppRow r : riskList) {
+                StringBuilder why = new StringBuilder();
+                for (String w : r.spyReasons) why.append("\n   • ").append(w);
+                spyCard.addView(appRowView(r, r.riskCategory + " (" + r.spyScore
+                        + ") • " + r.classification + " • origem: " + r.originKind
+                        + why + "\n   → " + r.recommendation));
+            }
+
+            // ----- Teste de trackers -----
+            section("Trackers das grandes empresas (privacidade)",
+                    "Varredura offline das assinaturas de SDKs embutidas nos seus apps "
+                    + "(sem internet: lido do manifesto de cada app, estilo Exodus). "
+                    + "Presença = código da empresa dentro do app. Indicador de "
+                    + "coleta de dados, não de malware.");
+            LinearLayout trCard = card();
+            trCard.addView(tv(appsWithTrackers + " de " + userApps.size()
+                    + " apps não-sistema-puro (inclui sistema atualizado) têm pelo menos 1 rastreador embutido.", 15, TXT, true));
+            if (companies.isEmpty())
+                trCard.addView(tv("Nenhuma assinatura conhecida encontrada. ✅", 14, ACC, false));
+            for (Map.Entry<String, Integer> e : companies)
+                trCard.addView(tv("• " + e.getKey() + " — em " + e.getValue() + " app(s)",
+                        14, TXT, false));
+            List<AppRow> byTrackers = new ArrayList<>(userApps);
+            Collections.sort(byTrackers, new Comparator<AppRow>() {
+                public int compare(AppRow a, AppRow b) {
+                    return b.trackers.size() - a.trackers.size();
+                }
+            });
+            trCard.addView(tv("\nApps com mais rastreadores (toque para abrir):", 14, MUT, true));
+            int shown = 0;
+            for (AppRow r : byTrackers) {
+                if (r.trackers.isEmpty() || shown >= 10) break;
+                StringBuilder names = new StringBuilder();
+                for (String t : r.trackers) {
+                    if (names.length() > 0) names.append(", ");
+                    names.append(t);
+                }
+                trCard.addView(appRowView(r, r.trackers.size() + " rastreador(es): " + names));
+                shown++;
+            }
+            trCard.addView(tv("Limite honesto: assinatura conhecida detecta SDK embutido; "
+                    + "rastreador próprio ou ofuscado pode não aparecer. Sem nota ≠ limpo.",
+                    12, MUT, false));
+        };
+
+        tabBuilders[2] = () -> {
+            newTabRoot(2, "Apps", "Quem tem acesso ao quê, apps fora da loja e instalações recentes.");
+            // ----- Quem tem acesso ao quê -----
+            root = tabRoots[2];
+            addAppSearch();
+            section("Quem tem acesso ao quê",
+                    "Apps não-sistema-puro (inclui sistema atualizado) com permissão sensível concedida. Toque num grupo para abrir; "
+                    + "toque num app para ir direto às permissões dele.");
+            for (String group : GROUPS.keySet()) {
+                List<AppRow> inGroup = groups.get(group);
+                LinearLayout c = card();
+                final LinearLayout body = new LinearLayout(this);
+                body.setOrientation(LinearLayout.VERTICAL);
+                final boolean open0 = expandedGroups.contains(group);
+                body.setVisibility(open0 ? View.VISIBLE : View.GONE);
+                final TextView head = tv(group + " — " + inGroup.size() + " app(s)  "
+                        + (open0 ? "▾" : "▸"), 16, TXT, true);
+                final String groupName = group;
+                final int groupCount = inGroup.size();
+                head.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        boolean open = body.getVisibility() != View.VISIBLE;
+                        body.setVisibility(open ? View.VISIBLE : View.GONE);
+                        if (open && body.getChildCount() == 0) fillPermissionGroup(body, groupName, inGroup);
+                        if (open) expandedGroups.add(groupName);
+                        else expandedGroups.remove(groupName);
+                        head.setText(groupName + " — " + groupCount + " app(s)  "
+                                + (open ? "▾" : "▸"));
+                    }
+                });
+                c.addView(head);
+                if (open0) fillPermissionGroup(body, group, inGroup);
+                c.addView(body);
+            }
+
+            // ----- Fora da loja / recentes -----
+            root = tabRoots[2];
+            section("Apps fora da Play Store",
+                    "Instalados por outro caminho (APK, outra loja). É onde mora app modificado — "
+                    + "confira se você reconhece todos.");
+            LinearLayout sideCard = card();
+            if (sideloaded.isEmpty())
+                sideCard.addView(tv("Nenhum. Todos os seus apps vieram da Play Store. ✅",
+                        14, TXT, false));
+            for (AppRow r : sideloaded)
+                sideCard.addView(appRowView(r, "instalador: "
+                        + (r.installer == null ? "desconhecido" : labelOf(r.installer, byPkg)
+                           + " (" + r.installer + ")")));
+
+            long cutoff = data.cutoff;
+            List<AppRow> recent = new ArrayList<>();
+            for (AppRow r : userApps) if (r.firstInstall >= cutoff) recent.add(r);
+            Collections.sort(recent, new Comparator<AppRow>() {
+                public int compare(AppRow a, AppRow b) {
+                    return Long.compare(b.firstInstall, a.firstInstall);
+                }
+            });
+            section("Instalados nos últimos 30 dias", null);
+            LinearLayout recentCard = card();
+            if (recent.isEmpty())
+                recentCard.addView(tv("Nenhum app novo no último mês.", 14, TXT, false));
+            SimpleDateFormat df = new SimpleDateFormat("dd/MM/yyyy",
+                    Locale.forLanguageTag("pt-BR"));
+            for (AppRow r : recent)
+                recentCard.addView(appRowView(r, "instalado em "
+                        + df.format(new Date(r.firstInstall))));
+        };
+
+        tabBuilders[3] = () -> {
+            newTabRoot(3, "Aparelho", "Portas abertas, apps padrão e saúde do aparelho.");
+            // ----- Apps padrão -----
+            root = tabRoots[3];
+            section("Apps padrão do aparelho",
+                    "Quem lê suas mensagens e ligações por padrão. Confira se reconhece.");
+            LinearLayout defCard = card();
+            for (String[] role : roles) {
+                String holder = defaultPkgs.get(role[0]);
+                defCard.addView(tv(role[1] + ": " + (holder == null ? "Sem nota"
+                        : "(nenhum)".equals(holder) ? "(nenhum)"
+                        : labelOf(holder, byPkg) + " (" + holder + ")"), 14, TXT, false));
+            }
+            defCard.addView(openBtn("Abrir apps padrão",
+                    Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+
+            // ----- Portas abertas -----
+            root = tabRoots[3];
+            section("Portas abertas",
+                    "Poderes especiais que quase ninguém confere. Confira se você reconhece cada um.");
+            doorCard("♿ Acessibilidade ativa",
+                    "Pode ler a tela e tocar por você — caminho clássico de app espião.",
+                    accessibility, byPkg, Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            doorCard("👑 Administradores do dispositivo",
+                    "Podem impedir desinstalação e apagar o aparelho.",
+                    admins, byPkg, "android.settings.DEVICE_ADMIN_SETTINGS");
+            doorCard("🔔 Ouvintes de notificação",
+                    "Leem suas notificações, inclusive códigos de banco.",
+                    notifListeners, byPkg, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+
+            LinearLayout overlayCard = card();
+            overlayCard.addView(tv("🪟 Aparecer sobre outros apps — " + overlay.size()
+                    + " app(s)", 16, TXT, true));
+            overlayCard.addView(tv("Overlay pode desenhar telas falsas por cima de outros apps.",
+                    13, MUT, false));
+            for (AppRow r : overlay) overlayCard.addView(appRowView(r, null));
+            overlayCard.addView(openBtn("Abrir configurações de overlay",
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+
+            LinearLayout installCard = card();
+            installCard.addView(tv("📦 Podem instalar outros apps — " + installers.size()
+                    + " app(s)", 16, TXT, true));
+            installCard.addView(tv("Fontes desconhecidas liberadas por app.", 13, MUT, false));
+            for (AppRow r : installers) installCard.addView(appRowView(r, null));
+            installCard.addView(openBtn("Abrir configurações de instalação",
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES));
+
+            LinearLayout netCard = card();
+            netCard.addView(tv("🌐 VPN e DNS privado", 16, TXT, true));
+            netCard.addView(tv("VPN: " + (vpn == null ? "Sem nota (não consegui medir)"
+                    : vpn ? "ativa (interface de túnel detectada)" : "nenhuma detectada"),
+                    14, TXT, false));
+            netCard.addView(tv("DNS privado: " + dnsText, 14, TXT, false));
+            netCard.addView(openBtn("Abrir DNS privado",
+                    "android.settings.PRIVATE_DNS_SETTINGS"));
+            // ----- Saúde do aparelho / checklist -----
+            root = tabRoots[3];
+            section("Saúde do aparelho",
+                    "Checklist com atalho direto pra tela certa das configurações.");
+            LinearLayout health = card();
+            checkRow(health, lockSecure == null ? null : lockSecure,
+                    "Bloqueio de tela seguro (PIN, padrão ou senha)",
+                    lockSecure == null ? "Sem nota" : lockSecure ? "ativo" : "NÃO ativo",
+                    Settings.ACTION_SECURITY_SETTINGS);
+            checkRow(health, biometric,
+                    "Biometria cadastrada (digital ou rosto)",
+                    biometric == null ? "Sem nota" : biometric ? "cadastrada" : "não cadastrada",
+                    Settings.ACTION_SECURITY_SETTINGS);
+            checkRow(health, patchMonths == null ? null : patchMonths <= 3,
+                    "Patch de segurança: " + (patch != null ? patch : "Sem nota"),
+                    patchMonths == null ? "Sem nota"
+                            : patchMonths == 0 ? "deste mês"
+                            : "há " + patchMonths + (patchMonths == 1 ? " mês" : " meses"),
+                    Settings.ACTION_DEVICE_INFO_SETTINGS);
+            checkRow(health, adb == null ? null : adb == 0, "Depuração USB",
+                    adb == null ? "NÃO VERIFICADO" : adb == 1 ? "LIGADA" : "desligada",
+                    Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+            checkRow(health, devOpts == null ? null : devOpts == 0, "Opções de desenvolvedor",
+                    devOpts == null ? "NÃO VERIFICADO" : devOpts == 1 ? "ligadas" : "desligadas",
+                    Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+            Boolean bootOk = null;
+            if (verifiedBoot != null) bootOk = "green".equals(verifiedBoot);
+            else if (flashLocked != null) bootOk = "1".equals(flashLocked);
+            checkRow(health, bootOk, "Boot verificado / bootloader travado",
+                    bootOk == null ? "Sem nota (aparelho não expôs)"
+                            : bootOk ? "verificado" : "ATENÇÃO: " + verifiedBoot,
+                    Settings.ACTION_DEVICE_INFO_SETTINGS);
+        };
 
         root = tabRoots[0];
         if (!hist.isEmpty()) {
@@ -2146,9 +2336,9 @@ public class MainActivity extends Activity {
             File dir = new File(getCacheDir(), "auditorias");
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, reportFileName);
-            FileOutputStream out = new FileOutputStream(f);
-            out.write(reportText.getBytes("UTF-8"));
-            out.close();
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(reportText.getBytes("UTF-8"));
+            }
         } catch (Exception ignored) { /* compartilhar texto continua disponível */ }
     }
 
@@ -2171,20 +2361,20 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req == 4101 && res == RESULT_OK && data != null && data.getData() != null) {
-            try {
-                OutputStream out = getContentResolver()
-                        .openOutputStream(data.getData());
-                if (out != null) {
-                    out.write(reportText.getBytes("UTF-8"));
-                    out.close();
-                    Toast.makeText(this, "Relatório .txt salvo",
-                            Toast.LENGTH_SHORT).show();
-                }
-            } catch (Exception e) {
-                Toast.makeText(this, "Não consegui salvar o .txt",
-                        Toast.LENGTH_SHORT).show();
+        if (req != 4101) return;
+        String export = pendingExport, file = pendingFile;
+        pendingExport = pendingFile = null;
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            byte[] bytes = export != null ? export.getBytes("UTF-8")
+                    : java.nio.file.Files.readAllBytes(new File(new File(getCacheDir(), "auditorias"), file).toPath());
+            try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new java.io.IOException();
+                out.write(bytes);
             }
+            Toast.makeText(this, "Relatório .txt salvo", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Não consegui salvar o .txt", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -2276,7 +2466,7 @@ public class MainActivity extends Activity {
     }
 
     void doorCard(String title, String desc, List<String> pkgs,
-                  Map<String, AppRow> byPkg, String settingsAction, StringBuilder rep) {
+                  Map<String, AppRow> byPkg, String settingsAction) {
         LinearLayout c = card();
         c.addView(tv(title + " — " + pkgs.size(), 16, TXT, true));
         c.addView(tv(desc, 13, MUT, false));
@@ -2289,7 +2479,6 @@ public class MainActivity extends Activity {
                     : pr.systemFlag ? "(pré-instalado)" : "⚠️ app seu"));
         }
         c.addView(openBtn("Abrir nas configurações", settingsAction));
-        rep.append(title).append(": ").append(pkgs.size()).append("\n");
     }
 
     void checkRow(LinearLayout parent, Boolean ok, String label, String value,
@@ -2330,6 +2519,25 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    private void fillPermissionGroup(LinearLayout body, String group, List<AppRow> inGroup) {
+        if (inGroup.isEmpty())
+            body.addView(tv("Nenhum app seu com essa permissão. ✅", 13, MUT, false));
+        for (AppRow r : inGroup) {
+            String extra = !r.unexpectedGroups.isEmpty()
+                    ? "⚠️ incompatível com " + r.purpose + ": "
+                      + joinGroups(r.unexpectedGroups)
+                    : r.sensitiveCount > 0
+                      ? r.sensitiveCount + " grupo(s) sensível(is), "
+                        + "compatível(is) com " + r.purpose : null;
+            if (r.bgLocation) extra = (extra == null ? "" : extra + "\n   ")
+                    + "📍 localização em segundo plano (o tempo todo)";
+            else if (r.preciseLocation && group.startsWith("📍"))
+                extra = (extra == null ? "" : extra + "\n   ")
+                        + "📍 localização precisa (GPS)";
+            body.addView(appRowView(r, extra));
+        }
+    }
+
     void addAppSearch() {
         final EditText search = new EditText(this);
         search.setHint("Buscar app por nome ou pacote");
@@ -2353,7 +2561,8 @@ public class MainActivity extends Activity {
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
             public void afterTextChanged(Editable e) {
                 results.removeAllViews();
-                String q = e.toString().trim().toLowerCase(Locale.ROOT);
+                searchText = e.toString();
+                String q = searchText.trim().toLowerCase(Locale.ROOT);
                 if (q.length() < 2) return;
                 LinearLayout c = new LinearLayout(MainActivity.this);
                 c.setOrientation(LinearLayout.VERTICAL);
@@ -2382,9 +2591,11 @@ public class MainActivity extends Activity {
                 results.addView(c);
             }
         });
+        if (!searchText.isEmpty()) search.setText(searchText);
     }
 
     void showDetail(String pkg) {
+        detailPackage = pkg;
         detailOpen = true;
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
@@ -2534,6 +2745,10 @@ public class MainActivity extends Activity {
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setBackgroundColor(BG);
+        if (tabBuilders[currentTab] != null) {
+            tabBuilders[currentTab].run();
+            tabBuilders[currentTab] = null;
+        }
         ScrollView sv = tabScrolls[currentTab];
         if (sv.getParent() != null) ((ViewGroup) sv.getParent()).removeView(sv);
         shell.addView(sv, new LinearLayout.LayoutParams(
