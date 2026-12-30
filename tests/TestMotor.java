@@ -46,7 +46,37 @@ public class TestMotor {
         return "Suspeito".equals(r.riskCategory) || "Alto risco".equals(r.riskCategory);
     }
 
+    static void testAuditRefresh() {
+        MainActivity.Audit before = new MainActivity.Audit();
+        MainActivity.Audit after = new MainActivity.Audit();
+        MainActivity.AppRow a = app("teste");
+        MainActivity.AppRow b = app("teste");
+        b.firstInstall = a.firstInstall;
+        before.apps = Arrays.asList(a);
+        after.apps = Arrays.asList(b);
+        check("UI1 Primeira leitura sempre publicada", !after.sameReadings(null), "");
+        check("UI2 Mesma leitura em objetos novos preserva a tela", after.sameReadings(before), "");
+        b.grantedPerms.add("android.permission.CAMERA");
+        check("UI3 Permissão alterada mesmo sem mudança de nota", !after.sameReadings(before), "");
+        b.grantedPerms.clear();
+        b.signerHashes.add("outro");
+        check("UI4 Mudança de certificado atualiza o relatório", !after.sameReadings(before), "");
+        b.signerHashes.clear();
+        after.appOpsFailures = 1;
+        check("UI5 Falha de AppOps invalida a leitura anterior", !after.sameReadings(before), "");
+        after.appOpsFailures = 0;
+        after.appsLoadFailed = true;
+        check("UI6 Falha do PackageManager não mantém nota antiga", !after.sameReadings(before), "");
+        after.appsLoadFailed = false;
+        after.dnsMode = "off";
+        check("UI7 Mudança nas configurações do aparelho", !after.sameReadings(before), "");
+        after.dnsMode = null;
+        after.apps = Collections.emptyList();
+        check("UI8 Remoção de pacote", !after.sameReadings(before), "");
+    }
+
     public static void main(String[] args) throws Exception {
+        testAuditRefresh();
         Set<String> platform = set("plat0001");
         Set<String> google = set("gms00001", "vending1", "photos01", "safety01");
         Set<String> samsung = set("sam00001", "sam00002");
