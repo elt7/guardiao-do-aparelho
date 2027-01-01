@@ -7,16 +7,40 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publicar uma nova versão oficial (somente main)
+        type: boolean
+        required: true
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      PUBLISH_RELEASE: ${{
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        inputs.publish == true }}
+    outputs:
+      package_name: ${{ steps.verify.outputs.package_name }}
+      version_name: ${{ steps.verify.outputs.version_name }}
+      version_code: ${{ steps.verify.outputs.version_code }}
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Recusar publicação fora da main
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref != 'refs/heads/main'
+        run: |
+          echo "Publicação oficial só pode ser solicitada na main." >&2
+          exit 1
 
       - name: Setup JDK 17 (Temurin)
         uses: actions/setup-java@v5
@@ -28,21 +52,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${ANDROID_HOME:-}" ]; then
-            if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
-              ANDROID_HOME="$ANDROID_SDK_ROOT"
-            else
-              ANDROID_HOME="/usr/local/lib/android/sdk"
-            fi
+            ANDROID_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           export ANDROID_HOME
 
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "sdkmanager não encontrado em $SDKMANAGER" >&2
-            exit 1
-          fi
-
+          test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
 
@@ -51,67 +67,147 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-34/android.jar"
           test -x "$ANDROID_HOME/build-tools/34.0.0/aapt2"
 
-      - name: Restaurar keystore de assinatura (opcional)
+      - name: Restaurar keystore oficial (somente publicação)
+        if: env.PUBLISH_RELEASE == 'true'
         env:
-          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_KEYSTORE_B64: ${{ env.PUBLISH_RELEASE == 'true' && secrets.SIGNING_KEYSTORE_B64 || '' }}
         run: |
           set -euo pipefail
-          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
-            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > ./debug.keystore
-            echo "debug.keystore restaurado a partir do secret SIGNING_KEYSTORE_B64"
-          else
-            echo "SIGNING_KEYSTORE_B64 vazio; o build.sh gerará um debug.keystore local"
+          if [ -z "${SIGNING_KEYSTORE_B64:-}" ]; then
+            echo "Secret SIGNING_KEYSTORE_B64 obrigatório para publicação." >&2
+            exit 1
           fi
+          test ! -e ./debug.keystore
+          umask 077
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > ./debug.keystore
+          test -s ./debug.keystore
+
+      - name: Conferir que build de teste não usa chave oficial
+        if: env.PUBLISH_RELEASE != 'true'
+        run: test ! -e ./debug.keystore
 
       - name: Compilar, testar e verificar o APK
         run: chmod +x build.sh && ./build.sh
 
-      - name: Publicar APK como artefato
+      - name: Conferir pacote, versão, assinatura e hash
+        id: verify
+        run: |
+          set -euo pipefail
+          MANIFEST=app/AndroidManifest.xml
+          NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$MANIFEST" | head -1)
+          CODE=$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' "$MANIFEST" | head -1)
+          PACKAGE=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$MANIFEST" | head -1)
+          [[ "$NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$CODE" =~ ^[1-9][0-9]*$ ]]
+          test "$PACKAGE" = com.diego.guardiaoaparelho
+          APK="guardiao-aparelho-v$NAME.apk"
+          test -s "$APK"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          BADGING=$("$BT/aapt2" dump badging "$APK")
+          grep -Fq "package: name='$PACKAGE' versionCode='$CODE' versionName='$NAME'" <<< "$BADGING"
+
+          CERTS=$("$BT/apksigner" verify --print-certs "$APK")
+          SIGNER=$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest: / {print tolower($2)}' <<< "$CERTS")
+          if [ "$PUBLISH_RELEASE" = true ]; then
+            # Certificado do APK oficial v4.2.2 verificado; não aceitar chave temporária.
+            EXPECTED=7b383d247a1299673c6cb3e31b0812998ce5ddd2ce1748fe8c1e5eef0a89accb
+            if [ "$SIGNER" != "$EXPECTED" ]; then
+              echo "Assinatura do APK não corresponde ao certificado oficial v4.2.2." >&2
+              exit 1
+            fi
+          else
+            echo "APK de testes, não destinado a atualização de instalações oficiais."
+          fi
+          printf 'package_name=%s\nversion_name=%s\nversion_code=%s\napk_sha256=%s\n' \
+            "$PACKAGE" "$NAME" "$CODE" "$(sha256sum "$APK" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Enviar APK oficial verificado como artefato
+        if: env.PUBLISH_RELEASE == 'true'
         uses: actions/upload-artifact@v6
         with:
-          name: guardiao-aparelho-apk
+          name: guardiao-aparelho-apk-oficial
           path: guardiao-aparelho-v*.apk
           if-no-files-found: error
 
-      - name: Publicar GitHub Release
-        if: github.event_name != 'pull_request'
+      - name: Enviar APK de testes como artefato
+        if: env.PUBLISH_RELEASE != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: guardiao-aparelho-apk-teste
+          path: guardiao-aparelho-v*.apk
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: guardiao-publicacao-oficial
+      cancel-in-progress: false
+    steps:
+      - name: Checkout do commit verificado
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Obter APK oficial verificado
+        uses: actions/download-artifact@v7
+        with:
+          name: guardiao-aparelho-apk-oficial
+
+      - name: Criar apenas uma tag e release novas
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.build.outputs.version_name }}
+          CODE: ${{ needs.build.outputs.version_code }}
+          PACKAGE: ${{ needs.build.outputs.package_name }}
+          EXPECTED_APK_SHA: ${{ needs.build.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' app/AndroidManifest.xml | head -1)
-          if [ -z "$VERSION_NAME" ]; then
-            echo "versionName não encontrado em app/AndroidManifest.xml" >&2
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$CODE" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_APK_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$PACKAGE" = com.diego.guardiaoaparelho
+          MANIFEST=app/AndroidManifest.xml
+          test "$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$MANIFEST" | head -1)" = "$NAME"
+          test "$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' "$MANIFEST" | head -1)" = "$CODE"
+
+          TAG="v$NAME"
+          APK="guardiao-aparelho-v$NAME.apk"
+          test -s "$APK"
+          printf '%s  %s\n' "$EXPECTED_APK_SHA" "$APK" | sha256sum -c -
+
+          # Não publicar uma execução antiga se a main avançou.
+          MAIN_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          test "$MAIN_SHA" = "$GITHUB_SHA"
+
+          # Qualquer tag ou release existente (inclusive rascunho) requer revisão manual.
+          TAGS=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          RELEASES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "refs/tags/$TAG" <<< "$TAGS" || grep -Fxq "$TAG" <<< "$RELEASES"; then
+            echo "Tag ou release $TAG já existe; nada será substituído." >&2
             exit 1
           fi
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v${VERSION_NAME}"
-          fi
+          # A API cria uma referência nova ou falha; não há force-push nem exclusão.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
 
-          APK=$(ls -1 guardiao-aparelho-v*.apk | head -n 1)
-          SHA256=$(sha256sum "$APK" | awk '{print $1}')
-          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           {
-            echo "APK oficial do Guardião do Aparelho ${TAG}."
+            echo "APK oficial do Guardião do Aparelho $NAME (versionCode $CODE)."
             echo
-            echo "- Arquivo: \`${APK}\`"
-            echo "- SHA-256: \`${SHA256}\`"
-            echo "- 100% offline"
-            echo "- Zero permissão \`INTERNET\`"
-            echo "- 72 testes automatizados passando"
+            echo "- SHA-256: $EXPECTED_APK_SHA"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Certificado de assinatura oficial conferido"
+            echo "- 100% offline; sem permissão INTERNET"
             echo "- minSdk 26 / targetSdk 34"
-            echo
-            echo "Baixe o APK anexado e instale no aparelho (Android 8.0 ou superior)."
           } > "$NOTES_FILE"
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release ${TAG} já existe; criação ignorada."
-          else
-            gh release create "$TAG" "$APK" \
-              --target "$GITHUB_SHA" \
-              --title "Guardião do Aparelho ${TAG}" \
-              --notes-file "$NOTES_FILE"
-          fi
+          gh release create "$TAG" "$APK" --verify-tag \
+            --title "Guardião do Aparelho $TAG" --notes-file "$NOTES_FILE"
