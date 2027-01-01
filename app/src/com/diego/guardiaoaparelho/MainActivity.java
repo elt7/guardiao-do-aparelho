@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
             MUT = 0xFF94A3B8, ACC = 0xFF4ADE80, WARN = 0xFFFACC15,
             BAD = 0xFFF87171, BLUE = 0xFF38BDF8, CARD2 = 0xFF1E2C4A, LINE = 0xFF24365C;
     // v4.2.1: única fonte da versão (cabeçalho, UI e apêndice); o manifesto usa o mesmo versionName.
-    static final String VERSION = "4.2.1";
+    static final String VERSION = "4.2.2";
 
     // Grupos de permissões sensíveis: rótulo -> permissões Android
     static final LinkedHashMap<String, String[]> GROUPS = new LinkedHashMap<>();
