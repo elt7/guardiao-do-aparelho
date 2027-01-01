@@ -60,13 +60,15 @@ na raiz do projeto.
 Requer Android 8.0 (API 26) ou superior. APK pequeno, sem bibliotecas.
 
 O GitHub Actions (`.github/workflows/build-release.yml`) compila o APK,
-roda os testes e publica o artefato em todo push para `main`, tag `v*`,
-pull request e disparo manual. Em `main`, tags `v*` e disparo manual, o
-workflow também cria um GitHub Release quando a versão ainda não existe.
-Para assinar sempre com a mesma chave, cadastre o secret de repositório
-`SIGNING_KEYSTORE_B64` com o `debug.keystore` em Base64 (alias
-`androiddebugkey`, senha `android`). Sem esse secret, o CI gera uma chave
-nova a cada execução. Nunca commite o keystore.
+roda os testes e envia um artefato de **teste** em push para `main`, tag `v*`,
+pull request e disparo manual padrão. Esses artefatos usam uma chave
+temporária e não servem para atualizar a instalação oficial.
+
+Uma publicação oficial exige disparo manual na branch `main` com
+`publish: true` e o secret `SIGNING_KEYSTORE_B64` configurado com a chave
+oficial original. O workflow confere pacote, versão, certificado e hash
+do APK e só cria uma tag e uma release novas. Tags e releases preexistentes
+não são sobrescritas. Nunca commite o keystore.
 
 ## Família de apps
 
@@ -265,3 +267,9 @@ Correções comprovadas por testes (72 cenários JVM em `tests/TestMotor.java`):
 - **build.sh**: exige JDK 17 e zip, roda os testes antes, falha se o
   classes.dex não entrar no APK, confere versão, minSdk/targetSdk e
   bloqueia qualquer permissão além de QUERY_ALL_PACKAGES.
+
+## Novidades da v4.2.3
+
+- Metadados da versão (manifesto, interface e teste de regressão) sincronizados em 4.2.3 (código 9).
+- APKs de teste separados da publicação oficial, com verificação do certificado original, pacote, versão e hash antes de criar uma nova release.
+- Sem mudança nas permissões, no funcionamento offline ou no motor de auditoria nesta atualização.

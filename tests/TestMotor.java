@@ -696,9 +696,9 @@ public class TestMotor {
         while (pm.find()) perms.add(pm.group(1));
         String src = new String(Files.readAllBytes(Paths.get(
                 "app/src/com/diego/guardiaoaparelho/MainActivity.java")), "UTF-8");
-        check("MV Versão única 4.2.2 (código 8), só QUERY_ALL_PACKAGES, sem 'v4.1' fixo",
+        check("MV Versão única 4.2.3 (código 9), só QUERY_ALL_PACKAGES, sem 'v4.1' fixo",
                 mf.contains("android:versionName=\"" + MainActivity.VERSION + "\"")
-                        && mf.contains("android:versionCode=\"8\"") && "4.2.2".equals(MainActivity.VERSION)
+                        && mf.contains("android:versionCode=\"9\"") && "4.2.3".equals(MainActivity.VERSION)
                         && perms.equals(Arrays.asList("android.permission.QUERY_ALL_PACKAGES"))
                         && !src.contains("Aparelho v4.1") && !src.contains("TXT (v4.2)"),
                 perms.toString());
